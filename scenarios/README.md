@@ -7,7 +7,7 @@ something we have observed yet;** replace it with real results as you run them.
 ## Run
 
 ```bash
-cd ~/ros2_ws/interiit_integrated/InterIIT_Swarm_v4
+cd <repo>
 ./run_scenario.sh list                       # all scenarios
 ./run_scenario.sh link_rc_blackout_long_one  # run one with the 3-D window
 GUI=false ./run_scenario.sh vision_camera_blackout_long      # headless

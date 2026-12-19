@@ -69,6 +69,31 @@ Only the selected drones' IPs must be set. Same switch: launch argument `drones:
 One drone in simulation needs no switch: `./run_v4_mission.sh -n 1` (any task).
 The camera is opened by the browser on the host, not by the container.
 
+## Real drones with the D455 depth camera: network camera (`netcam` service)
+Docker cannot open the D455 over USB (Docker Desktop has no USB pass-through), so the camera is opened on the HOST by a
+small streamer and its frames (colour + lossless 16-bit depth + the camera's own calibration) go into the container,
+where the SAME tracker code runs and publishes the same ROS topics. Works on Windows and Ubuntu.
+The Ubuntu default without Docker is unchanged: `./run_d455_tracker.sh` (camera over USB), then `ros2 launch ...`.
+
+On the host (camera on USB 3; only Python + `pip install pyrealsense2 numpy opencv-python`, no swarm code needed):
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\run_d455_stream.ps1          # Windows (creates tools\.venv_stream once)
+python3 tools/d455_stream_server.py --push 127.0.0.1:8093                     # Ubuntu
+```
+Page http://127.0.0.1:8094/ shows live colour + depth and the stream rate. Then:
+```bash
+docker compose up netcam                                         # tracker in the container: floor calibration 8 s, then TRACKING
+docker compose exec netcam swarm-fly drones:=m2,m1 task:=line    # dry run (never arms)
+docker compose exec netcam swarm-fly drones:=4 task:=line dry_run:=false   # REAL flight: dry_run:=false LAST
+docker compose exec netcam ./kill.sh                             # emergency disarm   (./operator.sh land = gentle land)
+```
+(Older Docker on Ubuntu: `docker-compose` with a hyphen.) Only ONE program may hold the camera: stop
+`./run_d455_tracker.sh` before starting the streamer. Not done in Docker: the tape-square calibration at tracker start
+(it needs the camera directly) -> `camera.mount_x/y/yaw` in hardware.yaml stay as last calibrated.
+Network cost measured on one PC: raw colour + zlib depth 30 fps, ~27 ms camera-to-pose (png colour: 17 fps, too slow).
+Browser depth experiment: `tools\run_d455_stream.ps1 -ProbeOnly` (or `--probe-only`) opens http://127.0.0.1:8094/probe,
+which tells whether that browser can read real 16-bit D455 depth.
+
 ## Notes
 * Source is bind-mounted at `/ws`; `build/ install/ log/` live in named volumes. After pulling an image update that adds
   nodes (as the RGB mode did), run `docker compose down -v` once so the volumes pick up the new entry points (the

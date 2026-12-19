@@ -79,7 +79,7 @@ def scan(args):
         print('No status replies: cannot tell. Check the link and run again.')
     elif not diff:
         print('The flags did not change with AUX3: this firmware does not report altitude hold in MSP_STATUS boxes,\n'
-              'or AUX3 does not switch it. Tell Claude; do NOT fly direct mode on a guess.')
+              'or AUX3 does not switch it. Check the firmware; do NOT fly direct mode on a guess.')
     else:
         for v, b in diff.items():
             print(f'AUX3 {v}: flags differ from 1500 by bits {[i for i in range(32) if (b ^ base) >> i & 1]} '

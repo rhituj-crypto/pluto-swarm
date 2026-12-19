@@ -6,7 +6,7 @@ import pytest
 
 from swarm_v4 import params as P
 
-CFG = Path(__file__).resolve().parents[2] / 'src' / 'swarm_v4' / 'config' / 'drone_params_d1_1m.yaml'
+CFG = Path(__file__).resolve().parents[2] / 'src' / 'swarm_v4' / 'config' / 'mission.yaml'
 
 
 def test_site_file_lowers_flight_limits_but_not_the_planner():

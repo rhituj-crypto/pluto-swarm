@@ -34,7 +34,7 @@ Cheapest and lowest-delay first. Nothing is returned unless every pair of routes
 "Extra clearance" is `planning_clearance_m + safety_early_margin_m` (capped below `nominal_spacing`), which keeps
 a plan outside the band in which the runtime safety layer starts intervening.
 
-### Differences from the planner as delivered in `interiit_optimized_planner.zip`
+### Differences from the planner as originally delivered (optimized planner package)
 
 - **Direct tier added.** Most layouts in the mission arena need no search at all.
 - **Speed model.** The delivered code timed everything with `velocity_max`; missions fly with

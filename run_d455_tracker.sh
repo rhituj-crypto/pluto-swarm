@@ -86,7 +86,7 @@ fi
 #   1. now, camera still free: tools/show_centres.py --measure-only finds the tape (white or black) corners (~5 s);
 #   2. in the background: once the tracker logs "Floor saved" (~8 s after it starts), --from-tracker turns those corners
 #      into the tracker's floor frame and, if the origin moved > 0.5 cm / 0.2 deg, rewrites camera.mount_x_m /
-#      mount_y_m / mount_yaw_deg in every hardware*.yaml (backups .bak_tapeorigin_*). Wait for
+#      mount_y_m / mount_yaw_deg in hardware.yaml (backup .bak_tapeorigin_*). Wait for
 #      "=== TAPE ORIGIN SET ===" before launching the mission (the bridge reads hardware.yaml at launch).
 # TAPE_CAL=0 skips it; TAPE_CAL_STRICT=1 refuses to start when the tape cannot be seen; TAPE_COLOUR=white|black|auto.
 # A picture of every check: ~/swarm_hw_logs/tape_cal/
@@ -108,6 +108,7 @@ fi
 exec "${TRACKER_CMD[@]}" --ros --output-mode raw --long-range "${EXTRA[@]}" \
     --floor-height-hint "$CAMERA_HEIGHT" --ids "${TRACKER_IDS[@]}" \
     --marker-sizes "$MARKER_SIZE" "$MARKER_SIZE" "$MARKER_SIZE" "$MARKER_SIZE" \
-    --mount-default 0 0 0 0 0 0 "$@"
+    --mount-default 0 0 0 0 0 0 --flight-frame-config "$HW_CONFIG" \
+    --mission-config "${SWARM_PARAMS_FILE:-$REPO/src/swarm_v4/config/mission.yaml}" "$@"
 # zero lever arm on purpose: see tools/run_d455_windows.ps1 ("ambiguous 3D pose"); d455_bridge_node subtracts
 # marker.height_above_com_m (MARKER_LIFT is kept only for older notes)

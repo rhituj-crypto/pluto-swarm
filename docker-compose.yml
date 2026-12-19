@@ -104,6 +104,24 @@ services:
     # build first: the install/ volume can predate new entry points (e.g. rgb_estimator_node) after an image update
     command: ["bash", "-c", "colcon build --symlink-install > /dev/null && source install/setup.bash && exec ros2 launch swarm_v4 hardware_mission.launch.py hardware_config:=/ws/src/swarm_v4/config/hardware.yaml"]
 
+  # NETWORK CAMERA (tag netcam, 2026-12-05): second camera pipeline for Docker (Windows or Ubuntu).
+  # The default stays ./run_d455_tracker.sh on the Ubuntu host (camera on USB). Here the camera is on the HOST and
+  # streamed into this container; the tracker runs inside it (same code, same ROS topics), and missions run in the
+  # SAME container (docker compose exec), so ROS discovery stays inside it.
+  #   host:  python tools/d455_stream_server.py --push 127.0.0.1:8093      (pip install pyrealsense2 numpy)
+  #   1)     docker compose up netcam                                       (tracker; waits for the streamer)
+  #   2)     docker compose exec netcam swarm-fly drones:=m2,m1 task:=line        (dry run)
+  #          docker compose exec netcam swarm-fly drones:=4 dry_run:=false        (REAL flight, dry_run LAST)
+  #   KILL:  docker compose exec netcam ./kill.sh          LAND: docker compose exec netcam ./operator.sh land
+  netcam:
+    <<: *common
+    ports:
+      - "127.0.0.1:8093:8093"
+    stdin_open: true
+    tty: true
+    stop_grace_period: 15s
+    command: ["bash", "-c", "colcon build --symlink-install > /dev/null && source install/setup.bash && exec swarm-netcam-tracker"]
+
 volumes:
   ws_build:
   ws_install:

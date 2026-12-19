@@ -12,7 +12,7 @@ CFG = os.path.join(HERE, '..', '..', 'src', 'swarm_v4', 'config')
 
 
 def flight():
-    return Config(**PR.controller_overrides(PR.load_params(os.path.join(CFG, 'drone_params_d1_1m.yaml'))))
+    return Config(**PR.controller_overrides(PR.load_params(os.path.join(CFG, 'mission.yaml'))))
 
 
 def thr(cfg, z, vz, phase='HOLD', ref_z=0.7):

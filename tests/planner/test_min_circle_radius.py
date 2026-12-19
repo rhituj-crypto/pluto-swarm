@@ -16,7 +16,7 @@ HOMES = {2: [(0.59, -0.31, 0.7), (-0.61, 0.04, 0.7)],
 
 
 def flight_cfg(**kw):
-    p = P.load_params(os.path.join(CFG, 'drone_params_d1_1m.yaml'))
+    p = P.load_params(os.path.join(CFG, 'mission.yaml'))
     pc = PlannerConfig(**P.mission_planner_kwargs(p, control_lead_s=0.06))
     for k, v in kw.items():
         setattr(pc, k, v)
@@ -27,11 +27,11 @@ def test_default_is_off():
     assert PlannerConfig().min_circle_radius_m == 0.0
 
 
-def test_flight_file_sets_075():
-    assert flight_cfg().min_circle_radius_m == 0.75
+def test_flight_file_sets_085():
+    assert flight_cfg().min_circle_radius_m == 0.85
 
 
-@pytest.mark.parametrize('n,expected', [(2, 0.75), (3, 0.75), (4, 0.75)])
+@pytest.mark.parametrize('n,expected', [(2, 0.85), (3, 0.85), (4, 0.85)])
 def test_auto_radius_is_at_least_the_minimum(n, expected):
     f, _ = choose_formation(np.array(HOMES[n], float), 'circle', flight_cfg())
     assert f.radius == pytest.approx(expected, abs=1e-3)

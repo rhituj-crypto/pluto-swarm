@@ -31,7 +31,23 @@ import numpy as np
 
 # Values copied from swarm_v4.mission/executive.py so the ROS pipeline reproduces the v4 mission.
 FLOOR_TAGS = [(-2.6, -2.2), (2.6, -2.2), (-2.6, 2.2), (2.6, 2.2), (0.0, -2.7), (0.0, 2.7), (-2.7, 0.0), (2.7, 0.0)]
+FLOOR_TAGS_CAMERA_HEIGHT_M = 5.01     # camera height FLOOR_TAGS were laid out for (scaled with the camera, tag scale)
+FLOOR_TAGS_HFOV_DEG = 100.0           # ... and the camera they were laid out for: 100 deg along x, 4:3 image (1280 x 960)
+FLOOR_TAGS_ASPECT = 0.75
 FLIGHT_PHASES = ('TAKEOFF', 'SETTLE', 'PLAN', 'ACQUIRE', 'RECOVERY', 'WAVE', 'COMPLETE', 'HOLD', 'LAND')
+
+
+def sim_floor_tags(camera_height_m: float, hfov_deg: float = FLOOR_TAGS_HFOV_DEG,
+                   aspect: float = FLOOR_TAGS_ASPECT) -> list[tuple[float, float]]:
+    """FLOOR_TAGS moved so the camera sees them at the SAME image positions as the original layout (5.01 m, 100 deg,
+    4:3), for any height, field of view along x (hfov_deg) and image height/width (aspect). x and y scale separately
+    (fov87: a 58 x 87 deg portrait camera would otherwise cut the x = +-2.7 tags at the image edge). With the original
+    camera this is the old height-only scaling (tag scale)."""
+    t0 = math.tan(math.radians(FLOOR_TAGS_HFOV_DEG) / 2.0)
+    t = math.tan(math.radians(hfov_deg) / 2.0)
+    kx = camera_height_m * t / (FLOOR_TAGS_CAMERA_HEIGHT_M * t0)
+    ky = camera_height_m * t * aspect / (FLOOR_TAGS_CAMERA_HEIGHT_M * t0 * FLOOR_TAGS_ASPECT)
+    return [(x * kx, y * ky) for x, y in FLOOR_TAGS]
 
 
 def euler_to_quat(roll, pitch, yaw):
@@ -72,13 +88,14 @@ def parse_starts(text, n):
     return [(float(p[0]), float(p[1])) for p in pts]
 
 
-def start_layout(ids, seed, starts=None, min_sep=0.84, bounds=2.15):
-    """Same ground layout as swarm_v4.mission.executive.Mission for the same (n, seed)."""
+def start_layout(ids, seed, starts=None, min_sep=0.84, bounds=(-2.15, 2.15, -2.15, 2.15)):
+    """Same ground layout as swarm_v4.mission.executive.Mission for the same (n, seed, params file).
+    bounds = (x0, x1, y0, y1), see params.spawn_bounds()."""
     from swarm_v4.simulation.ground_vision_audit import scattered_starts
     n = len(ids)
     if starts is not None:
         return {f'D{k+1}': np.array([float(p[0]), float(p[1]), 0.0]) for k, p in enumerate(starts)}
-    return scattered_starts(n, seed, min_separation_m=min_sep, xy_bounds=(-bounds, bounds, -bounds, bounds))
+    return scattered_starts(n, seed, min_separation_m=min_sep, xy_bounds=tuple(bounds))
 
 
 class FusedLite:

@@ -125,7 +125,24 @@ RUN find ${WS} -maxdepth 2 -type f -name '*.sh' -exec sed -i 's/\r$//' {} + \
     && sed -i 's/\r$//' ${WS}/docker/entrypoint.sh && chmod +x ${WS}/docker/entrypoint.sh \
     && sed -i 's/\r$//' ${WS}/docker/web-desktop.sh && chmod +x ${WS}/docker/web-desktop.sh \
     && install -m 0755 ${WS}/docker/entrypoint.sh /usr/local/bin/swarm-entrypoint \
-    && install -m 0755 ${WS}/docker/web-desktop.sh /usr/local/bin/swarm-web-desktop
+    && install -m 0755 ${WS}/docker/web-desktop.sh /usr/local/bin/swarm-web-desktop \
+    && install -m 0755 ${WS}/docker/netcam_tracker.sh /usr/local/bin/swarm-netcam-tracker \
+    && install -m 0755 ${WS}/docker/fly.sh /usr/local/bin/swarm-fly
+
+# Network camera pipeline (tag netcam, 2026-12-05): the D455 tracker runs INSIDE the container and gets its frames from
+# tools/d455_stream_server.py on the host (Windows / Ubuntu, camera on USB). Own venv (opencv-contrib + pyrealsense2, like
+# the host tracker's .venv_jazzy), source copied to /opt/d455_tracker so the bind mount of the repo cannot hide it.
+# WITH_TRACKER=0 or no tracker in the build context: skipped (the netcam service then says so).
+ARG WITH_TRACKER=1
+RUN TRK=${WS}/d455f_aruco/d455f_aruco_ros2; \
+    if [ "${WITH_TRACKER}" = "1" ] && [ -f "$TRK/requirements.txt" ] && [ -f "$TRK/network_source.py" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends python3-venv && rm -rf /var/lib/apt/lists/* \
+      && python3 -m venv --system-site-packages /opt/tracker-venv \
+      && /opt/tracker-venv/bin/pip install --no-cache-dir -r "$TRK/requirements.txt" "scipy>=1.13" \
+      && mkdir -p /opt/d455_tracker && cp "$TRK"/*.py "$TRK/requirements.txt" /opt/d455_tracker/ \
+      && cd /opt/d455_tracker && /opt/tracker-venv/bin/python -c "import cv2, numpy, pyrealsense2, network_source, \
+d455f_aruco_localization; cv2.aruco; print('netcam tracker OK  opencv', cv2.__version__, 'numpy', numpy.__version__)"; \
+    else echo "NOTE: camera tracker source not in the build context: netcam service unavailable"; fi
 
 USER swarm
 RUN . /opt/ros/${ROS_DISTRO}/setup.sh \

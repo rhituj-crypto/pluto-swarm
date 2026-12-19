@@ -22,11 +22,14 @@ ENV_VAR = 'SWARM_HARDWARE_CONFIG'
 # exactly as if camera.allow_nominal_intrinsics were true in the file. A calibration file that IS set is still used.
 # Set by `hardware_mission.launch.py skip_calibration:=true` or docker compose SKIP_CAMERA_CALIBRATION=true.
 SKIP_CALIBRATION_ENV = 'SWARM_SKIP_CAMERA_CALIBRATION'
-# Fly the FIRST k drones listed in the file: comma list D1..Dk, e.g. "D1" (one drone) or "D1,D2". Ids must stay
-# consecutive (validator rule), so another physical drone flies alone by putting its ip / marker_id under D1.
-# Empty = every listed drone. The mission requires every SELECTED drone at preflight, so a 1-drone flight with the
-# 4-drone hardware.yaml needs SWARM_HARDWARE_DRONES=D1. Only the selected drones' IPs must be set.
-# Set by `hardware_mission.launch.py drones:=D1`, `hw_preflight --drones D1` or docker compose HARDWARE_DRONES=D1.
+# Fly a subset of the drones listed in the file:
+#   "3"         the first 3 drones (D1, D2, D3)
+#   "D1,D2"     these ids; they must be D1..Dk without gaps
+#   "m2,m3"     the drones with marker_id 2 and 3, in this order, renumbered D1, D2 for the run (ip, trims, hover data and
+#               marker id travel with each drone)
+# Empty = every listed drone. The mission requires every SELECTED drone at preflight. Only their IPs must be set.
+# Set by `hardware_mission.launch.py drones:=m2,m3`, `hw_preflight --drones m2` or docker compose HARDWARE_DRONES=m2.
+# The launch file puts it into the environment of every node, so they all load the same renumbered list.
 DRONES_ENV = 'SWARM_HARDWARE_DRONES'
 FT_TO_M = 0.3048
 
@@ -37,8 +40,22 @@ def calibration_bypassed() -> bool:
 
 
 def selected_drones(value: str | None = None) -> list[str]:
-    """Drone ids chosen with DRONES_ENV (or `value`): "D1, d3" -> ['D1', 'D3']; [] = no selection (all drones)."""
+    """Selection from DRONES_ENV (or `value`): "D1, d3" -> ['D1', 'D3'], "3" -> ['D1', 'D2', 'D3'], "m2, M3" -> ['m2', 'm3'];
+    [] = no selection (all drones). Marker and drone-id forms cannot be mixed; a repeated marker is an error."""
     raw = os.environ.get(DRONES_ENV, '') if value is None else value
+    toks = [t.strip() for t in str(raw).replace(';', ',').split(',') if t.strip()]
+    if len(toks) == 1 and toks[0].isdigit():                               # a count
+        if not 1 <= int(toks[0]) <= 10:
+            raise HardwareConfigError(f'drones {raw!r}: the number of drones must be 1..10')
+        return [f'D{k}' for k in range(1, int(toks[0]) + 1)]
+    marker = [bool(re.fullmatch(r'[mM]\d+', t)) for t in toks]
+    if any(marker):
+        if not all(marker):
+            raise HardwareConfigError(f'drones {raw!r}: use either marker ids (m2,m3) or drone ids (D1,D2), not both')
+        ms = [f'm{int(t[1:])}' for t in toks]
+        if len(set(ms)) != len(ms):
+            raise HardwareConfigError(f'drones {raw!r}: the same marker is listed twice')
+        return ms
     out = []
     for tok in str(raw).replace(';', ',').split(','):
         tok = tok.strip()
@@ -55,6 +72,18 @@ def _select_drones(data: dict, source: str) -> dict:
     drones_in = data.get('drones')
     if not sel or not isinstance(drones_in, dict):
         return data
+    if sel[0].startswith('m'):
+        def marker(d, entry):           # same default as build_config: D1 -> 0, D2 -> 1 ...
+            m = (entry or {}).get('marker_id')
+            k = _ID_RE.match(str(d))
+            return m if m is not None else (int(k.group(1)) - 1 if k else None)
+        by_marker = {marker(d, e): e for d, e in drones_in.items()}
+        unknown = [s for s in sel if int(s[1:]) not in by_marker]
+        if unknown:
+            raise HardwareConfigError(f'{DRONES_ENV}={",".join(sel)}: no drone with marker {", ".join(s[1:] for s in unknown)} '
+                                      f'in {source} (markers there: {", ".join(str(m) for m in by_marker)})')
+        return {**data, 'drones': {f'D{i}': {**(by_marker[int(s[1:])] or {}), 'marker_id': int(s[1:])}
+                                   for i, s in enumerate(sel, 1)}}
     listed = {str(d): d for d in drones_in}
     missing = [d for d in sel if d not in listed]
     if missing:
@@ -63,8 +92,7 @@ def _select_drones(data: dict, source: str) -> dict:
     want = [f'D{k}' for k in range(1, len(sel) + 1)]
     if sorted(sel, key=lambda s: (len(s), s)) != want:
         raise HardwareConfigError(f'{DRONES_ENV}={",".join(sel)}: drone ids must stay consecutive, select '
-                                  f'{",".join(want)}. To fly another physical drone, put its ip / marker_id under '
-                                  f'{want[-1] if len(want) == 1 else "those ids"} in {source}')
+                                  f'{",".join(want)}. To fly other drones, select them by marker, e.g. m2,m3')
     return {**data, 'drones': {d: drones_in[listed[d]] for d in sel}}
 
 # Per-drone entry (the `drones:` map is keyed by drone id D1..Dn).
@@ -81,6 +109,11 @@ DRONE_DEFAULTS = {
     'hover_ref_v_per_cell': None,
     'hover_counts_per_volt': 0.0,
     'hover_comp_max_counts': 150,
+    'throttle_max': None,          # upper throttle limit of THIS drone [RC counts]; None = rc.throttle.max
+    # 2026-12-05 (tag d3assist): per-drone controller floor assist (mission.yaml takeoff.floor_assist_rc / the code's 0.20 m
+    # switch-off height) for THIS drone. None = the global value.
+    'floor_assist_rc': None,
+    'floor_assist_until_m': None,
     # 2026-12-01 per-drone lift-off boost (direct mode): RC counts added to the throttle from the first flying command
     # after arming, held liftoff_boost_s then faded out over liftoff_boost_fade_s. For a drone that sits on the floor
     # (marker 2: hopped 0.05-0.20 m for 8 s, live_20261201_082239). 0 = off (default for every drone).
@@ -123,6 +156,14 @@ DEFAULTS = {
         # 2026-12-01: send-slot schedule (swarm_v4/hardware/link_schedule.py). 'free' = every link on its own timer
         # (default, as before); 'williams' = rounds split into n slots, order rotated by a balanced Latin square.
         'schedule': 'free',
+        # 2026-12-04 (tag mvyaml; was HEADING_MAX_AGE_S in hardware_mission.launch.py): the drone heading arrives over
+        # Wi-Fi MSP irregularly (stamps up to 130 ms p99); controller / estimator accept a heading this old
+        'heading_max_age_s': 0.30,
+        # 2026-12-04 (tag cleanup34; were launch argument defaults command_delay_s / max_link_round_trip_s)
+        'command_delay_s': 0.06,       # assumed controller -> actuator delay the estimator / planner predict ahead by
+        'max_round_trip_s': 0.15,      # slower MSP round trips -> drone not considered synchronised (clock_sync_node)
+        # 2026-12-04 (tag backlog): skip a 20 ms frame while the socket still holds more than this many bytes (0 = off)
+        'max_backlog_bytes': 0,
     },
     'rc': {
         'aux1': 1500,                  # plutocontrol default
@@ -138,6 +179,9 @@ DEFAULTS = {
         'pitch_gain': 1.0,
         'yaw_gain': 1.0,
         'max_stick_counts': 300,       # hard clamp of roll/pitch/yaw deflection about 1500
+        # 2026-12-04 (tag mvyaml; were launch arguments rc_per_rad / rc_per_mps2_thrust)
+        'per_rad': 1000.0,             # RC counts per radian of commanded tilt (2026-11-19 fit ~1400; 1000 = cautious)
+        'per_mps2_thrust': 75.0,       # UNCALIBRATED: controller throttle counts per m/s^2
         'throttle': {
             'mode': 'althold_rate',    # althold_rate: 1500 = hold height, deflection = climb rate | direct: thrust
             'center_in': 1500.0,       # the controller's hover value (hover_rc_preflight_placeholder)
@@ -147,6 +191,9 @@ DEFAULTS = {
             'deadband_eps': 2.0,       # controller deflection smaller than this is treated as "hold"
             'min': 1100,
             'max': 1900,
+            # 2026-12-04 (tag mvyaml; was 60 in hardware_mission.launch.py): direct mode only: the supervisor's own RC
+            # (fallback hold / descent) is centred this far BELOW center_in, so a blind descent can only sink
+            'fallback_below_hover_counts': 60.0,
         },
     },
     'arming': {
@@ -177,6 +224,9 @@ DEFAULTS = {
         'liftoff_v_jump_per_cell': 0.05,
         'post_arm_fast_s': 6.0,
         'post_arm_tau_s': 0.5,
+        # 2026-12-05 (tag slowalpha): smoothing of that reading outside the post-arm window, per bridge tick
+        # (20 Hz: 0.017 ~ 3 s time constant). Was the constant LineVoltage.SLOW_ALPHA.
+        'line_v_slow_alpha': 0.017,
     },
     'heading': {
         'source': 'fused',             # fused: IMU heading + slow marker-yaw offset | marker: marker yaw only
@@ -214,6 +264,9 @@ DEFAULTS = {
         'mount_y_m': 0.0,
         'mount_height_m': 9 * FT_TO_M,
         'mount_yaw_deg': 0.0,          # rotation of the image about the optical axis (0: image right = world +x)
+        # 2026-12-04 (tag axisturn): fixed turn of the flight frame that tools/show_centres.py adds to the tape alignment
+        # (the tape square fixes the axes only modulo 90 deg). 90 = world +y along the long image side.
+        'world_axis_turn_deg': 0.0,
         'mount_tilt_deg': [0.0, 0.0],  # small tilt about the camera x / y axes
         'assumed_latency_s': 0.10,     # capture -> arrival when the browser sends no usable capture time
         'max_frame_age_s': 0.5,        # older frames are dropped
@@ -221,6 +274,10 @@ DEFAULTS = {
         'floor_tags_enabled': False,   # refine the mount from surveyed floor tags at start-up
         'floor_tag_size_m': 0.15,
         'floor_tags': [],              # [{id: 40, x: 1.0, y: 0.8}, ...]
+        # 2026-12-04 (tag mvyaml; were literals in hardware_mission.launch.py)
+        'max_age_s_d455': 0.35,        # estimator: oldest camera fix it uses, D455 tracker [s]
+        'max_age_s_browser': 0.18,     # ... browser webcam [s]
+        'ready_max_age_s': 0.35,       # estimator: flight-ready only with an xy / z fix younger than this [s]
     },
     'marker': {
         'size_m': 0.06,                # black square side
@@ -353,6 +410,13 @@ def validate(cfg: dict, require_complete: bool = False) -> list[str]:
         _num(entry, 'low_pack_counts_per_volt', e_d, 0.0, 400.0)
         _num(entry, 'full_pack_above_v', e_d, 3.9, 4.4, allow_none=True)
         _num(entry, 'full_pack_counts', e_d, 0, 40, integer=True)
+        _num(entry, 'floor_assist_rc', e_d, 0.0, 80.0, allow_none=True)          # tag d3assist
+        _num(entry, 'floor_assist_until_m', e_d, 0.10, 0.60, allow_none=True)
+        if entry.get('throttle_max') is not None:
+            _num(entry, 'throttle_max', e_d, 1000, 2000, integer=True)
+            lo = cfg['rc']['throttle']['min']
+            if not e_d and isinstance(lo, int) and entry['throttle_max'] <= lo:
+                e_d.append('throttle_max must be above rc.throttle.min')
         e.extend(f'drones.{d}.{msg}' for msg in e_d)
     if numbers and sorted(numbers) != list(range(1, len(numbers) + 1)):
         e.append(f'drones: ids must be consecutive D1..D{len(numbers)} (got {sorted(drones)})')
@@ -384,6 +448,14 @@ def validate(cfg: dict, require_complete: bool = False) -> list[str]:
     for p in ('rc.roll_gain', 'rc.pitch_gain', 'rc.yaw_gain'):
         _num(cfg, p, e, 0.05, 5.0)
     _num(cfg, 'rc.max_stick_counts', e, 20, 500, integer=True)
+    _num(cfg, 'camera.world_axis_turn_deg', e, -180.0, 180.0)
+    _num(cfg, 'link.max_backlog_bytes', e, 0, 65536, integer=True)
+    for p, lo, hi in (('link.heading_max_age_s', 0.05, 2.0), ('link.command_delay_s', 0.0, 0.5),
+                      ('link.max_round_trip_s', 0.02, 2.0), ('rc.per_rad', 100.0, 5000.0),
+                      ('rc.per_mps2_thrust', 10.0, 300.0), ('rc.throttle.fallback_below_hover_counts', 0.0, 300.0),
+                      ('camera.max_age_s_d455', 0.02, 2.0), ('camera.max_age_s_browser', 0.02, 2.0),
+                      ('camera.ready_max_age_s', 0.02, 2.0)):
+        _num(cfg, p, e, lo, hi)
     thr = cfg['rc']['throttle']
     if thr['mode'] not in ('althold_rate', 'direct'):
         e.append("rc.throttle.mode: must be 'althold_rate' or 'direct'")
@@ -411,7 +483,7 @@ def validate(cfg: dict, require_complete: bool = False) -> list[str]:
     _num(cfg, 'deadman.hold_throttle', e, 1000, 2000, integer=True)
     _num(cfg, 'telemetry.cells', e, 1, 6, integer=True)
     for p, lo, hi in (('telemetry.liftoff_v_jump_per_cell', 0.0, 0.2), ('telemetry.post_arm_fast_s', 0.0, 30.0),
-                      ('telemetry.post_arm_tau_s', 0.05, 5.0)):
+                      ('telemetry.post_arm_tau_s', 0.05, 5.0), ('telemetry.line_v_slow_alpha', 0.001, 0.5)):
         _num(cfg, p, e, lo, hi)
     _num(cfg, 'heading.min_fixes', e, 1, 200, integer=True)
     if cfg['deadman']['land_after_s'] <= cfg['deadman']['hold_after_s']:
@@ -543,6 +615,11 @@ def load_hardware_config(path: str = '', require_complete: bool = False) -> dict
 
 def drone_ids(cfg: dict) -> list[str]:
     return list(cfg['drones'])
+
+
+def drone_summary(cfg: dict) -> str:
+    """'drones: D1=marker 2 (10.0.0.5), D2=marker 3 (10.0.0.7)' for the logs."""
+    return 'drones: ' + ', '.join(f'{d}=marker {e["marker_id"]} ({e["ip"] or "no ip"})' for d, e in cfg['drones'].items())
 
 
 def marker_table(cfg: dict) -> dict[int, str]:

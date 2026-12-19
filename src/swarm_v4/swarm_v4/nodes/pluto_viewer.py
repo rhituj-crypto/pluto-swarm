@@ -46,7 +46,7 @@ def _viewer_main(kind, ids, swarm_state, show_paths, trail_len, fps, q, stop, sc
                                  trail_len=trail_len, scene=scene)
         else:
             inner = PyBulletViewer(ids, swarm, direct=(kind == 'pybullet-direct'),
-                                   show_paths=show_paths, trail_len=trail_len)
+                                   show_paths=show_paths, trail_len=trail_len, scene=scene)
     except Exception as e:                    # noqa: BLE001  (cosmetic: the simulation runs without a window)
         print(f'[pluto_viewer] disabled: {e}', flush=True)
         return
@@ -140,7 +140,7 @@ class PyBulletViewer:
          dark ball    = the desired position right now (the target the drone is chasing)
     """
 
-    def __init__(self, ids, swarm, direct=False, show_paths=True, trail_len=150):
+    def __init__(self, ids, swarm, direct=False, show_paths=True, trail_len=150, scene=None):
         import pybullet as pb
         import pybullet_data
         self.pb = pb
@@ -151,7 +151,10 @@ class PyBulletViewer:
         self.cid = pb.connect(pb.DIRECT if direct else pb.GUI)
         pb.setAdditionalSearchPath(pybullet_data.getDataPath())
         pb.loadURDF('plane.urdf')
-        pb.resetDebugVisualizerCamera(3.8, 45, -32, [0, 0, 0.85])
+        reach = 3.8 if scene is None else max(3.8, 1.7 * max(scene.x_max, scene.y_max))
+        pb.resetDebugVisualizerCamera(reach, 45, -32, [0, 0, 0.85])
+        if scene is not None:
+            self._draw_scene(scene)
         mesh_dir = os.path.join(models_dir(), 'pluto_1_2', 'meshes')
         from .pluto_dynamics import find_model_sdf
         import xml.etree.ElementTree as ET
@@ -185,6 +188,32 @@ class PyBulletViewer:
                 vis = pb.createVisualShape(pb.GEOM_SPHERE, radius=0.035, rgbaColor=[*darker(drone_color(k)), 1.0])
                 self.target_ball.append(pb.createMultiBody(baseMass=0, baseVisualShapeIndex=vis,
                                                            basePosition=[0, 0, -10]))   # parked until a target exists
+
+    def _draw_scene(self, scene):
+        """Static lines, drawn once (no per-frame cost): taped arena (white), geofence box (orange: floor, posts,
+        ceiling), overhead camera (dark) with its view frustum and what it sees at the wave top (blue)."""
+        from .gazebo_viewer import fence_corners, view_footprint, FENCE_COLOR, VIEW_COLOR
+        pb = self.pb
+        def rect(x, y, z, color, width):
+            c = [(-x, -y), (x, -y), (x, y), (-x, y)]
+            for i in range(4):
+                pb.addUserDebugLine([*c[i], z], [*c[(i + 1) % 4], z], list(color), lineWidth=width)
+        rect(scene.x_max, scene.y_max, 0.003, (0.95, 0.95, 0.95), 2.0)
+        fx, fy = fence_corners(scene)
+        if abs(fx - scene.x_max) > 0.01 or abs(fy - scene.y_max) > 0.01:
+            rect(fx, fy, 0.004, FENCE_COLOR, 2.0)
+        if scene.ceiling_m > 0:
+            rect(fx, fy, scene.ceiling_m, FENCE_COLOR, 1.5)
+            for x, y in [(-fx, -fy), (fx, -fy), (fx, fy), (-fx, fy)]:
+                pb.addUserDebugLine([x, y, 0], [x, y, scene.ceiling_m], list(FENCE_COLOR), lineWidth=1.5)
+        h = scene.camera_height_m
+        cam = pb.createVisualShape(pb.GEOM_BOX, halfExtents=[0.09, 0.06, 0.04], rgbaColor=[0.12, 0.12, 0.12, 1])
+        pb.createMultiBody(baseMass=0, baseVisualShapeIndex=cam, basePosition=[0, 0, h])
+        if scene.camera_hfov_deg > 0:
+            vx, vy = view_footprint(scene)
+            rect(vx, vy, scene.view_z_m, VIEW_COLOR, 1.0)
+            for x, y in [(-vx, -vy), (vx, -vy), (vx, vy), (-vx, vy)]:
+                pb.addUserDebugLine([0, 0, h], [x, y, scene.view_z_m], list(VIEW_COLOR), lineWidth=1.0)
 
     def connected(self):
         """False once the user closed the PyBullet window."""

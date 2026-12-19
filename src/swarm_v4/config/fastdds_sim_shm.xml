@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SIMULATION ONLY (v4_mission.launch.py sets FASTRTPS_DEFAULT_PROFILES_FILE to this file; 2026-12-05, tag simfast).
+     The camera images (1280x960 colour + depth, 8.6 MB per frame) went through Fast DDS's default transports with a
+     small shared-memory segment -> ~23 ms per frame between processes. A 32 MB shared-memory segment carries them
+     whole; UDP stays enabled for anything that is not on this machine. The real-drone launch does not use this file. -->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+  <transport_descriptors>
+    <transport_descriptor>
+      <transport_id>shm_big</transport_id>
+      <type>SHM</type>
+      <segment_size>33554432</segment_size>
+      <maxMessageSize>33554432</maxMessageSize>
+    </transport_descriptor>
+    <transport_descriptor>
+      <transport_id>udp</transport_id>
+      <type>UDPv4</type>
+    </transport_descriptor>
+  </transport_descriptors>
+  <participant profile_name="sim_big_shm" is_default_profile="true">
+    <rtps>
+      <userTransports>
+        <transport_id>shm_big</transport_id>
+        <transport_id>udp</transport_id>
+      </userTransports>
+      <useBuiltinTransports>false</useBuiltinTransports>
+    </rtps>
+  </participant>
+</profiles>

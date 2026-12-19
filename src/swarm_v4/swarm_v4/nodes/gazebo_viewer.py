@@ -22,6 +22,7 @@ HOW IT WORKS:
 """
 from __future__ import annotations
 
+import math
 import os
 import signal
 import subprocess
@@ -67,6 +68,27 @@ class GazeboScene:
     y_max: float = PlannerConfig.y_max
     boundary_margin: float = PlannerConfig.boundary_margin
     camera_height_m: float = 5.01
+    # 2026-12-05 (tag scale): the real geofence and camera view, drawn as static wireframes (no per-frame cost).
+    # fence_x / fence_y: x/y flight limits (None = the arena minus boundary_margin, the old drawing); ceiling_m: fence top
+    fence_x: float | None = None
+    fence_y: float | None = None
+    ceiling_m: float = 0.0
+    camera_hfov_deg: float = 0.0           # > 0: draw the camera's view frustum down to view_z_m
+    camera_aspect: float = 0.75            # image height / width
+    view_z_m: float = 1.2                  # height of the drawn view footprint (top of the wave)
+
+
+def scene_from_params(p: dict, camera_height_m: float, hfov_deg: float = 100.0, aspect: float = 0.75) -> 'GazeboScene':
+    """GazeboScene of a params dict: taped arena, geofence (x/y limits + ceiling), camera and its view at the wave top."""
+    from swarm_v4.params import arena_box, geofence_half
+    box = arena_box(p)
+    fx, fy = geofence_half(p)
+    ax, ay = (box[0], box[1]) if box else (fx, fy)
+    ceiling = (box[2] - 0.20) if box else 2.0          # supervisor's flight ceiling (arena max height - 0.20 m)
+    top = float((p.get('flight') or {}).get('hover_height_m', 1.0)) + float((p.get('wave') or {}).get('amplitude_m', 0.2))
+    return GazeboScene(x_min=-ax, x_max=ax, y_min=-ay, y_max=ay, boundary_margin=0.0, camera_height_m=camera_height_m,
+                       fence_x=fx, fence_y=fy, ceiling_m=ceiling, camera_hfov_deg=hfov_deg, camera_aspect=aspect,
+                       view_z_m=top)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -107,6 +129,73 @@ def _origin_axes() -> list:
             _box_visual('axis_z', (0, 0, half), (thick, thick, AXIS_LENGTH_M), (0.1, 0.3, 0.95), True)]
 
 
+def _line_visual(name, p0, p1, width, color) -> str:
+    """A thin box from p0 to p1 (any direction)."""
+    p0, p1 = np.asarray(p0, float), np.asarray(p1, float)
+    d = p1 - p0
+    length = float(np.linalg.norm(d))
+    c = (p0 + p1) / 2
+    yaw = math.atan2(d[1], d[0])
+    pitch = -math.atan2(d[2], math.hypot(d[0], d[1]))
+    return (f'<visual name="{name}"><pose>{c[0]:.4f} {c[1]:.4f} {c[2]:.4f} 0 {pitch:.5f} {yaw:.5f}</pose>'
+            f'<geometry><box><size>{length:.4f} {width:.4f} {width:.4f}</size></box></geometry>'
+            f'{_material(color, True)}</visual>')
+
+
+FENCE_COLOR = (0.95, 0.45, 0.10)
+VIEW_COLOR = (0.15, 0.75, 0.95)
+
+
+def fence_corners(scene: 'GazeboScene'):
+    fx = scene.fence_x if scene.fence_x is not None else (scene.x_max - scene.boundary_margin)
+    fy = scene.fence_y if scene.fence_y is not None else (scene.y_max - scene.boundary_margin)
+    return fx, fy
+
+
+def view_footprint(scene: 'GazeboScene'):
+    """(half x, half y) of the area the camera sees at view_z_m (pinhole, no distortion)."""
+    th = math.tan(math.radians(scene.camera_hfov_deg) / 2)
+    dz = max(0.0, scene.camera_height_m - scene.view_z_m)
+    return dz * th, dz * th * scene.camera_aspect
+
+
+def _geofence(scene: 'GazeboScene') -> list:
+    """Geofence wireframe: outline on the floor, four corner posts and the outline at the ceiling."""
+    fx, fy = fence_corners(scene)
+    same = abs(fx - scene.x_max) < 0.01 and abs(fy - scene.y_max) < 0.01      # fence = taped arena: one floor line
+    out = [] if same else _rectangle_outline('fence_floor', -fx, fx, -fy, fy, OUTLINE_WIDTH_M, FENCE_COLOR)
+    if scene.ceiling_m > 0:
+        z = scene.ceiling_m
+        corners = [(-fx, -fy), (fx, -fy), (fx, fy), (-fx, fy)]
+        for i, (x, y) in enumerate(corners):
+            out.append(_line_visual(f'fence_post_{i}', (x, y, 0), (x, y, z), 0.02, FENCE_COLOR))
+            x2, y2 = corners[(i + 1) % 4]
+            out.append(_line_visual(f'fence_top_{i}', (x, y, z), (x2, y2, z), 0.015, FENCE_COLOR))
+    return out
+
+
+def _camera_view(scene: 'GazeboScene') -> list:
+    """Frustum edges from the camera to the corners of what it sees at view_z_m, and that rectangle."""
+    if scene.camera_hfov_deg <= 0:
+        return []
+    vx, vy = view_footprint(scene)
+    z, h = scene.view_z_m, scene.camera_height_m
+    corners = [(-vx, -vy), (vx, -vy), (vx, vy), (-vx, vy)]
+    out = []
+    for i, (x, y) in enumerate(corners):
+        out.append(_line_visual(f'view_ray_{i}', (0, 0, h), (x, y, z), 0.008, VIEW_COLOR))
+        x2, y2 = corners[(i + 1) % 4]
+        out.append(_line_visual(f'view_edge_{i}', (x, y, z), (x2, y2, z), 0.010, VIEW_COLOR))
+    return out
+
+
+def scene_visuals(scene: 'GazeboScene') -> list:
+    """Every static visual of the scene (also used by the Gazebo physics world)."""
+    return (_rectangle_outline('arena_edge', scene.x_min, scene.x_max, scene.y_min, scene.y_max,
+                               OUTLINE_WIDTH_M, (0.95, 0.95, 0.95))
+            + _geofence(scene) + _origin_axes() + _overhead_camera(scene.camera_height_m) + _camera_view(scene))
+
+
 def _overhead_camera(height_m: float) -> list:
     """The overhead RGB-D camera and a thin line from it down to the origin it defines."""
     return [_box_visual('camera_body', (0, 0, height_m), CAMERA_BODY_M, (0.12, 0.12, 0.12)),
@@ -130,13 +219,7 @@ def _target_ball(drone_id: str, index: int) -> str:
 
 def build_world_sdf(drone_ids, scene: GazeboScene = GazeboScene(), with_targets: bool = True) -> str:
     """Complete world file for the given drones. `with_targets` adds one target ball per drone."""
-    flight_area = (scene.x_min + scene.boundary_margin, scene.x_max - scene.boundary_margin,
-                   scene.y_min + scene.boundary_margin, scene.y_max - scene.boundary_margin)
-    scene_visuals = (_rectangle_outline('arena_edge', scene.x_min, scene.x_max, scene.y_min, scene.y_max,
-                                        OUTLINE_WIDTH_M, (0.95, 0.95, 0.95))
-                     + _rectangle_outline('flight_limit', *flight_area, OUTLINE_WIDTH_M, (0.95, 0.75, 0.10))
-                     + _origin_axes()
-                     + _overhead_camera(scene.camera_height_m))
+    visuals = scene_visuals(scene)
     drones = ''.join(_drone_include(d, k) for k, d in enumerate(drone_ids))
     targets = ''.join(_target_ball(d, k) for k, d in enumerate(drone_ids)) if with_targets else ''
     return f'''<?xml version="1.0"?>
@@ -158,7 +241,7 @@ def build_world_sdf(drone_ids, scene: GazeboScene = GazeboScene(), with_targets:
       <material><ambient>0.45 0.5 0.45 1</ambient><diffuse>0.45 0.5 0.45 1</diffuse></material></visual>
   </link></model>
   <model name="arena"><static>true</static><link name="link">
-    {"".join(scene_visuals)}
+    {"".join(visuals)}
   </link></model>
   {drones}
   {targets}

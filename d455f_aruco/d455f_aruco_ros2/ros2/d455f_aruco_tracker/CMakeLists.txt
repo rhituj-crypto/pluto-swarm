@@ -39,6 +39,8 @@ install(FILES
   "${tracker_root}/realsense_box_json.py"
   "${tracker_root}/realsense_gravity_alignment.py"
   "${tracker_root}/latency_metrics.py"
+  "${tracker_root}/preview_stream.py"
+  "${tracker_root}/network_source.py"
   DESTINATION lib/${PROJECT_NAME}
 )
 

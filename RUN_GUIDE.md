@@ -81,11 +81,9 @@ cd ~/DRONA/pluto-swarm-sim
 source /opt/ros/jazzy/setup.bash
 source install/setup.bash
 export ROS_DOMAIN_ID=42
-ros2 launch swarm_v4 hardware_mission.launch.py drones:=D1 vision:=d455 d455_port:=0 dry_run:=false \
-  task:=hover wave_seconds:=15 max_seconds:=60 \
-  hardware_config:=$PWD/src/swarm_v4/config/hardware.yaml \
-  params_file:=$PWD/src/swarm_v4/config/drone_params_d1_1m.yaml
+ros2 launch swarm_v4 hardware_mission.launch.py drones:=D1 task:=hover wave_seconds:=15 max_seconds:=60 dry_run:=false
 ```
+(Defaults: D455 tracker on this PC, `config/mission.yaml`, `config/hardware.yaml`; `drones:=m3` picks a drone by marker.)
 
 What happens: preflight -> arm -> straight up at 0.15 m/s to 1 m over the start point -> settle -> hold for
 `wave_seconds` (15 s) -> land -> disarm. The whole run stops after `max_seconds` (60 s) at the latest.
@@ -101,12 +99,9 @@ collision layer pushes one drone up and the other down, so they never hold the s
 both batteries >= 3.75 V resting (`./battery.sh`). In the camera window: marker 2 and marker 1 both boxed, each red
 FRONT arrow on its drone's nose (marker 1 uses offset 180). Same terminals 1 and 2 as above, then terminal 3:
 ```bash
-ros2 launch swarm_v4 hardware_mission.launch.py drones:=D1,D2 vision:=d455 d455_port:=0 dry_run:=false \
-  task:=hover wave_seconds:=15 max_seconds:=60 \
-  hardware_config:=$PWD/src/swarm_v4/config/hardware.yaml \
-  params_file:=$PWD/src/swarm_v4/config/drone_params_d1_1m.yaml
+ros2 launch swarm_v4 hardware_mission.launch.py drones:=D1,D2 task:=hover wave_seconds:=15 max_seconds:=60 dry_run:=false
 ```
-D2 alone: `drones:=D1 hardware_config:=$PWD/src/swarm_v4/config/hardware_d2_alone.yaml`.
+D2 alone: `drones:=m1` (marker 1).
 
 ## Stopping
 
@@ -134,7 +129,7 @@ Flight logs are saved in `~/swarm_hw_logs/live_<date>_<time>/` (`mission_v4_n1_r
 * Battery compensation (bridge, `hardware.yaml`): throttle = `hover_throttle` 1595 + 220 x (4.13 - V),
   limited to +-70 (measured on this drone: hover throttle of 6 flights within +-13). Too high on a fresh pack (climbs past 1.1 m) -> `hover_throttle` -15. Too low (does not
   reach 1 m) -> +15.
-* Limits: `failsafe.batt_warn_v` 3.50 / `batt_land_v` 3.40 in `drone_params_d1_1m.yaml` (below ~3.8 V the throttle fit is
+* Limits: `failsafe.batt_warn_v` / `batt_land_v` in `mission.yaml` (below ~3.8 V the throttle fit is
   extrapolated: if a drone cannot hold height, ALTITUDE_DEFICIT / THRUST_MARGIN_LOW still lands it).
 
 ## Fitting each drone's hover throttle (after flights)
@@ -177,7 +172,7 @@ second of flight:
 | Hover throttle (bridge battery compensation, max +-70) | D1: 1595 + 220 x (4.13 - V); D2: 1601 + 238 x (4.13 - V) |
 | Battery limits | warn 3.50, land 3.40 V per cell (compensation cap +-175, throttle max 1880) |
 | D1 trims | roll 0, pitch 0 |
-| Hover height | 1.00 m (`drone_params_d1_1m.yaml`) |
+| Hover height | 1.00 m (`mission.yaml`, `flight.hover_height_m`) |
 | Heading fusion | `offset_tau_s: 0.8` |
 | Camera | D455F, 1280x720 @ 30 fps, about 2.77 m above the floor |
 
@@ -192,4 +187,3 @@ Tuning hints:
   `python3 tools/pluto_acc_calibrate.py --ip <drone ip>`.
 * slides the same way every flight (in the drone's own frame) even after that -> `roll_trim` / `pitch_trim`
   in steps of 10, or a bent frame / weak motor.
-* Old D1 (marker 0, IP 10.224.31.181) settings: `hardware.yaml.bak_20261129_d1old`.

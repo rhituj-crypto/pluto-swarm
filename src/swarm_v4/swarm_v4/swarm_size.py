@@ -1,6 +1,6 @@
 """Single source of truth for how many drones the v4 stack supports, and helpers that stay correct for tiny swarms.
 
-The original Inter IIT task is 4..10 drones. The stack now accepts 1..10 so that a single drone (or two or three) can
+The original task is 4..10 drones. The stack now accepts 1..10 so that a single drone (or two or three) can
 be flown and watched; every limit check in the code base goes through this module instead of hard-coding "4..10".
 
   MIN_DRONES, MAX_DRONES      supported range (1..10)

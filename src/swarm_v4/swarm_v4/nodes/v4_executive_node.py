@@ -36,7 +36,8 @@ from swarm_v4.planner.geometry import choose_formation
 from swarm_v4.state_layer import rgbd_perception as P
 from swarm_v4.simulation.marker_vision import CameraConfig
 from swarm_v4.params import load_params, mission_planner_kwargs, check_mission, takeoff as params_takeoff, \
-    summary as params_summary
+    start_area, summary as params_summary, mission_timing as params_mission_timing, \
+    timing_summary as params_timing_summary
 from .v4_common import EstimateCache, make_traj_msg, json_msg, parse_faults
 from swarm_v4.swarm_size import check_drone_count, min_pairwise_distance
 
@@ -128,7 +129,7 @@ def main(args=None):
                          ('preflight_timeout_s', 3.0), ('preflight_frames', 5),
                          ('camera_height_m', 5.01), ('hfov_deg', 100.0), ('report_dir', ''),
                          ('autostart', True), ('startup_settle_s', 2.0), ('faults_json', ''),
-                         ('params_file', ''),   # '' = config/drone_params.yaml (swarm_v4/params.py)
+                         ('params_file', ''),   # '' = config/mission.yaml (swarm_v4/params.py)
                          # the GCS clock must be synchronised with every drone (clock_sync_node) before the
                          # mission starts and before arming
                          ('require_clock_sync', True),
@@ -139,9 +140,18 @@ def main(args=None):
                          # which position-sigma axes the planner's separation margins use: 'xyz' (default, unchanged)
                          # or 'xy' (RGB-only camera: height is baro-anchored and noisier than x/y, but pair separation
                          # is a horizontal quantity)
-                         ('planner_sigma_axes', 'xyz')]:
+                         ('planner_sigma_axes', 'xyz'),
+                         # plan / transition / recovery re-plan in a child PROCESS instead of a thread (sim launch: on;
+                         # default off = hardware unchanged). See planner/process_job.py (tag scale, 2026-12-05)
+                         ('planner_process', False),
+                         # >= 0: exit this node that many seconds (wall clock) after MISSION_END and the report; the
+                         # sim launch then shuts the whole simulation down (2026-12-06, tag autoexit). Default -1 =
+                         # keep running (hardware unchanged)
+                         ('exit_after_done_s', -1.0)]:
                 self.declare_parameter(k, v)
             g = lambda k: self.get_parameter(k).value
+            self.exit_after_done_s = float(g('exit_after_done_s'))
+            self.exit_timer = None
             self.ids = sorted(g('drone_ids'))
             self.n = check_drone_count(len(self.ids), 'v4_executive_node')
             self.tasks = [str(t) for t in g('tasks')]
@@ -157,6 +167,11 @@ def main(args=None):
             self.params = load_params(g('params_file'))
             self.climb, self.climb_accel, self.stagger = params_takeoff(
                 self.params, speed=float(g('takeoff_speed_mps')), stagger=float(g('takeoff_stagger_s')))
+            self.start_area = start_area(self.params)      # (x0, x1, y0, y1); checked here so a bad file fails at start-up
+            # 2026-12-04 (tag mvyaml): gates / time limits from mission.yaml `mission_timing` (defaults = the old literals)
+            self.mt = params_mission_timing(self.params)
+            for line in params_timing_summary(self.params):
+                self.get_logger().info('effective ' + line)
             self.min_sep = float(g('min_start_sep_m'))
             self.pf_timeout = float(g('preflight_timeout_s'))
             self.pf_frames = int(g('preflight_frames'))
@@ -177,7 +192,8 @@ def main(args=None):
                                marker_side_m=float(g('marker_side_m')), width=int(g('image_width')),
                                height=int(g('image_height')))
             pc.camera_wave_bounds_xy = cam.visible_bounds(pc.hover_z + pc.wave_amplitude,
-                                                          buffer_m=float(g('marker_side_m')) * .7)
+                                                          buffer_m=float(g('marker_side_m'))
+                                                          * self.mt['camera_view_buffer_frac'])
             self.pf_max_sigma = float(g('preflight_max_sigma_m'))
             self.planner_sigma_axes = str(g('planner_sigma_axes'))
             if self.planner_sigma_axes not in ('xyz', 'xy'):
@@ -206,13 +222,23 @@ def main(args=None):
             # 2026-12-02 (tag liftfix) on request: late_alone_ok -> a lone LATE riser is a slow lift-off, not a swap
             # (needs an early riser too). Marker 3 / 4 on 3.95-4.06 V packs rose 2.5-4.4 s late with every other drone on
             # time and landed the swarm as IDENTITY_MISMATCH (live_20261202_231252, 232151). Logged as SLOW_LIFTOFF.
-            self.ident = P.IdentityMonitor(self.ids, tol_s=min(0.80, 0.4 * self.stagger), rise_m=0.15, spurious_m=0.15,
-                                           hold_s=0.3, baseline_n=10, no_rise_after_s=15.0, late_alone_ok=True)
+            ti = self.mt['takeoff_identity']
+            self.ident = P.IdentityMonitor(self.ids, tol_s=min(ti['tol_max_s'], ti['tol_frac'] * self.stagger),
+                                           rise_m=ti['rise_m'], spurious_m=ti['spurious_m'], hold_s=ti['hold_s'],
+                                           baseline_n=ti['baseline_n'], no_rise_after_s=ti['no_rise_s'],
+                                           late_alone_ok=ti['late_alone_ok'])
             self.slow_reported = set()
             # 2026-12-01 (later, on request): no-rise limit 10 -> 15 s (loosen the take-off time limits).
             # 2026-12-01 on request: no-rise limit 4 -> 10 s. Marker 0 / marker 2 at full packs hopped 5-15 cm for 5-8 s
             # before the height integrator lifted them; at 4 s the whole swarm was landed (live_20261201_081930, 090036).
             self.pool = ThreadPoolExecutor(max_workers=1)
+            self.proc_pool = None
+            if bool(self.get_parameter('planner_process').value):
+                import multiprocessing
+                from concurrent.futures import ProcessPoolExecutor
+                from swarm_v4.planner.process_job import warm_up
+                self.proc_pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context('spawn'))
+                self.proc_pool.submit(warm_up)
             self.future = None
             self.future_kind = None
             self.est = EstimateCache(self.ids)
@@ -392,6 +418,20 @@ def main(args=None):
             self.future = self.pool.submit(fn, *a)
             self.future_kind = kind
 
+        def submit_planner(self, kind, steps):
+            """Planner steps [(method, args, kwargs)]: in the child process when planner_process, else in the thread."""
+            if self.proc_pool is not None:
+                from swarm_v4.planner.process_job import run_planner_steps, PlannerFuture
+                self.future = PlannerFuture(self.proc_pool.submit(run_planner_steps, self.planner, steps), self)
+                self.future_kind = kind
+            else:
+                def job():
+                    res = None
+                    for name, args, kwargs in steps:
+                        res = getattr(self.planner, name)(*args, **kwargs)
+                    return res
+                self.submit(kind, job)
+
         def publish_refs(self, refs, stamp, ctl_phase):
             self.traj_pub.publish(make_traj_msg(self.ids, refs, stamp))
             self.ctl_phase = ctl_phase
@@ -539,13 +579,14 @@ def main(args=None):
                 pc = self.pcfg
                 obs = {d: fused[d].position.copy() for d in self.ids}
                 mind = min_pairwise_distance([obs[d][:2] for d in self.ids], default=math.inf)   # inf for one drone
-                within = all(pc.x_min + .30 < p[0] < pc.x_max - .30 and pc.y_min + .30 < p[1] < pc.y_max - .30 for p in obs.values())
+                x0, x1, y0, y1 = self.start_area
+                within = all(x0 < p[0] < x1 and y0 < p[1] < y1 for p in obs.values())
                 grounded = all(abs(p[2]) < self.pf_ground_tol for p in obs.values())
                 why = None
                 if mind < self.min_sep - 0.05:
                     why = f'PREFLIGHT_START_SPACING {mind:.3f}'
                 elif not within:
-                    why = 'PREFLIGHT_GROUND_GEOFENCE'
+                    why = f'PREFLIGHT_GROUND_GEOFENCE start x {x0:+.2f}..{x1:+.2f} y {y0:+.2f}..{y1:+.2f}'
                 elif not grounded:
                     why = 'PREFLIGHT_NOT_ON_GROUND'
                 elif self.tasks[0] != 'hover':
@@ -593,8 +634,10 @@ def main(args=None):
             # still needs ~4 s to climb). 2 drones: 15.2 -> 19.2 s; 4 drones: 17.2 -> 21.2 s.
             # 2026-12-01 (later, on request): + 6 s per drone (3 drones never were inside +-0.10 m together within 20 s,
             # live_20261201_124158). 1 drone 18.2 -> 24.2 s, 2: 19.2 -> 31.2 s, 3: 20.2 -> 38.2 s, 4: 21.2 -> 45.2 s.
-            if self.phase == 'TAKEOFF' and now - self.takeoff_t0 > max(10 + self.stagger * self.n,
-                                                                       ramp_s + self.stagger * self.n + 12 + 6 * self.n):
+            tt = self.mt['takeoff_timeout']
+            if self.phase == 'TAKEOFF' and now - self.takeoff_t0 > max(
+                    tt['base_s'] + self.stagger * self.n,
+                    ramp_s + self.stagger * self.n + tt['extra_s'] + tt['per_drone_s'] * self.n):
                 self.land('TAKEOFF_TIMEOUT')
                 return
             # 2026-11-29: a Pluto leaves the floor much faster than the 0.15 m/s ramp (0.8 m after 3 s while the ramp was
@@ -617,23 +660,28 @@ def main(args=None):
                         self.t_start[d] = min(self.t_start[d], now - profile_time_at(zd, hz, self.climb, self.climb_accel))
             # 2026-12-02 (tag altband) on request: band 0.10 -> 0.15 m (all drones inside together: 230940 took 23.8 s with
             # D3 inside only 3 %; replay: +-0.15 reached at 11.5 s). SETTLE -> PLAN gate (0.13 m / 0.14 m/s) unchanged.
-            if self.phase == 'TAKEOFF' and all(abs(fused[d].position[2] - hz) < 0.15 for d in self.ids):
+            if self.phase == 'TAKEOFF' and all(abs(fused[d].position[2] - hz) < self.mt['takeoff_altitude_band_m']
+                                               for d in self.ids):
                 self.set_phase('SETTLE')
                 self.settle_since = None
                 self.settle_t0 = now
                 self.event('ALTITUDE_REACHED')
             if self.phase == 'SETTLE':
-                stable = all(np.linalg.norm(fused[d].velocity) < 0.14 and
-                             np.linalg.norm(fused[d].position - np.array([*self.home[d], hz])) < 0.13 for d in self.ids)
+                sg = self.mt['settle']
+                stable = all(np.linalg.norm(fused[d].velocity) < sg['speed_m_s'] and
+                             np.linalg.norm(fused[d].position - np.array([*self.home[d], hz])) < sg['tol_m']
+                             for d in self.ids)
                 if stable:
                     self.settle_since = self.settle_since if self.settle_since is not None else now
-                    if now - self.settle_since > 0.5:
+                    if now - self.settle_since > sg['dwell_s']:
                         self.set_phase('PLAN')
                 else:
                     self.settle_since = None
                 # 2026-12-01 on request: was 25 s after the take-off command, so a long take-off left SETTLE almost no time.
                 # Now also at least 15 s + 3 s per drone after ALTITUDE_REACHED.
-                if now - self.takeoff_t0 > 25 and (self.settle_t0 is None or now - self.settle_t0 > 15 + 3 * self.n):
+                st = self.mt['settle_timeout']
+                if now - self.takeoff_t0 > st['min_since_takeoff_s'] and (
+                        self.settle_t0 is None or now - self.settle_t0 > st['base_s'] + st['per_drone_s'] * self.n):
                     self.land('SETTLE_TIMEOUT')
                     return
             if self.phase in ('TAKEOFF', 'SETTLE'):
@@ -655,7 +703,8 @@ def main(args=None):
                 return
             if self.future is None:
                 self.feed_planner(fused)
-                self.submit('plan', self._job_plan, self.tasks[self.task_i], now, list(self.ids))
+                self.submit_planner('plan', [('request', (self.tasks[self.task_i],), {'ids': list(self.ids)}),
+                                             ('plan_now', (now,), {})])
                 self.event('PLANNING_STARTED', self.tasks[self.task_i])
             if self.future_kind == 'plan' and self.future.done():
                 fut, self.future, self.future_kind = self.future, None, None
@@ -729,7 +778,7 @@ def main(args=None):
                     # 2026-12-01: hold during the re-plan at the hover height, not at the (possibly sagged) height
                     pos = {d: np.array([p[0], p[1], self.pcfg.hover_z], float) for d, p in pos.items()}
                 self.hold_refs = (self.hold_at(pos), 'RECOVERY')
-                self.submit('recovery_replan', self.planner.replan_after_recovery, now)
+                self.submit_planner('recovery_replan', [('replan_after_recovery', (now,), {})])
                 self.publish_refs(self.hold_refs[0], t_exec, 'RECOVERY')
                 return
             if out.status in ('BLOCKED', 'REPLAN_REQUIRED'):
@@ -777,17 +826,20 @@ def main(args=None):
             else:
                 self.transition_settled_since = None
             waited = now - self.transition_wait
-            if self.transition_settled_since is not None and now - self.transition_settled_since >= 0.3:
+            tr = self.mt['transition']
+            if self.transition_settled_since is not None and now - self.transition_settled_since >= tr['dwell_s']:
                 self.event('TRANSITION_PLANNING', f'all drones below {limit:.2f} m/s after {waited:.1f} s')
-            elif waited > 8.0:
+            elif waited > tr['settle_timeout_s']:
                 worst = max(speeds, key=speeds.get)
-                self.event('TRANSITION_SETTLE_TIMEOUT', f'{worst} still at {speeds[worst]:.2f} m/s after 8 s; planning anyway')
+                self.event('TRANSITION_SETTLE_TIMEOUT', f'{worst} still at {speeds[worst]:.2f} m/s after '
+                                                        f'{tr["settle_timeout_s"]:g} s; planning anyway')
             else:
                 return
             self.transition_wait = None
             self.transition_settled_since = None
             self.feed_planner(fused)
-            self.submit('transition', self._job_plan, self.tasks[self.task_i], now, list(self.planner.ids))
+            self.submit_planner('transition', [('request', (self.tasks[self.task_i],), {'ids': list(self.planner.ids)}),
+                                               ('plan_now', (now,), {})])
 
         # Resumes trajectory execution after supervisor reports fault condition cleared for required dwell time.
         def resume(self, now, fused):
@@ -853,6 +905,16 @@ def main(args=None):
             self.set_phase('DONE')
             self.event('MISSION_END', f'{outcome} {reason or ""}')
             self.write_report()
+            if self.exit_after_done_s >= 0 and self.exit_timer is None:
+                # wall-clock timer: the simulated /clock may stop once the mission is over
+                from rclpy.clock import Clock, ClockType
+                self.get_logger().info(f'mission over: executive exits in {self.exit_after_done_s:g} s '
+                                       f'(simulation shuts down; exit_on_end:=false keeps it open)')
+                self.exit_timer = self.create_timer(self.exit_after_done_s, self._exit_now,
+                                                    clock=Clock(clock_type=ClockType.STEADY_TIME))
+
+        def _exit_now(self):
+            raise SystemExit(0)
 
         # Serializes comprehensive mission events, timing, supervisor statistics, and flight metrics to JSON.
         def write_report(self):
@@ -901,6 +963,8 @@ def main(args=None):
             node.stop_reason = node.stop_reason or 'SHUTDOWN'
             node.write_report()
         node.pool.shutdown(wait=False, cancel_futures=True)
+        if node.proc_pool is not None:
+            node.proc_pool.shutdown(wait=False, cancel_futures=True)
         node.destroy_node()
         rclpy.try_shutdown()
 

@@ -26,10 +26,12 @@ import numpy as np
 
 from swarm_v4.simulation.rigid_body import (RigidBodyQuad, QuadParameters, LinkModel, PlantMismatch,
                                          PROVISIONAL_PARAMETER_NOTE)
+from swarm_v4.simulation.realism import Realism, load_realism, physics_overrides
 from swarm_v4.swarm_size import check_drone_count
 from swarm_v4.sim_pacing import VisionPacer
 from .ros_helpers import to_stamp
 from .clock_sync_node import PROBE_TOPIC, reply_topic
+from swarm_v4.params import load_params, spawn_bounds
 from .v4_common import euler_to_quat, parse_faults, parse_starts, start_layout, json_msg, read_traj_msg
 
 PLANT_FAULTS = ('rc_blackout', 'motor_degrade', 'wind', 'tilt_kick', 'baro_jump')
@@ -62,6 +64,7 @@ def main(args=None):
         def __init__(self):
             super().__init__('swarm_v4_plant')
             for k, v in [('drone_ids', ['D1', 'D2', 'D3', 'D4']), ('seed', 1), ('starts_json', ''),
+                         ('params_file', ''),   # only for the start area of the random ground layout
                          # physics runs at 1/physics_dt (100 Hz); published rates are kept moderate because every
                          # rclpy subscriber pays ~1 ms executor overhead per message
                          ('physics_dt', 0.01), ('truth_hz', 50.0), ('baro_hz', 20.0), ('heading_hz', 50.0),
@@ -91,7 +94,14 @@ def main(args=None):
                          # use that clock, so a non-zero value exercises the GCS clock synchronisation.
                          ('drone_clock_offset_s', [0.0]),
                          # only drawn by the Gazebo window (overhead camera above the world origin)
-                         ('camera_height_m', 5.01)]:
+                         ('camera_height_m', 5.01), ('hfov_deg', 100.0),
+                         # image height / width = world y / world x of the drawn view (fov87: 58 x 87 deg -> 1.711)
+                         ('camera_aspect', 0.75),
+                         # real-drone effects (simulation/realism.py, config/sim_realism.yaml); '' = the default file
+                         ('realism', False), ('realism_file', ''),
+                         # 'plant' = this node integrates the drones (default); 'gazebo' = Gazebo (DART) does the rigid-body
+                         # physics in-process, stepped in lockstep (simulation/gz_physics.py)
+                         ('physics', 'plant')]:
                 self.declare_parameter(k, v)
             g = lambda k: self.get_parameter(k).value
             self.ids = sorted(g('drone_ids'))
@@ -104,8 +114,14 @@ def main(args=None):
             self.clock_offset = dict(zip(self.ids, clock_offsets))
             self.seed = int(g('seed'))
             self.dt = float(g('physics_dt'))
-            starts = start_layout(self.ids, self.seed, parse_starts(g('starts_json'), len(self.ids)))
-            self.q = QuadParameters().validate()
+            starts = start_layout(self.ids, self.seed, parse_starts(g('starts_json'), len(self.ids)),
+                                  bounds=spawn_bounds(load_params(g('params_file'))))
+            # what the windows draw: arena, geofence, overhead camera and its view (tag scale)
+            from .gazebo_viewer import scene_from_params
+            self.scene = scene_from_params(load_params(g('params_file')), float(g('camera_height_m')), float(g('hfov_deg')),
+                                           float(g('camera_aspect')))
+            self.realism_cfg = load_realism(str(g('realism_file'))) if bool(g('realism')) else None
+            self.q = QuadParameters(**(physics_overrides(self.realism_cfg) if self.realism_cfg else {})).validate()
             link = LinkModel(delay_s=float(g('link_delay_s')), jitter_s=float(g('link_jitter_s')),
                              loss_prob=float(g('link_loss_prob')))
             mm = PlantMismatch(mass_scale=float(g('mass_scale')), thrust_scale=tuple(float(x) for x in g('thrust_scale')),
@@ -116,10 +132,31 @@ def main(args=None):
                                gust_sd_mps=float(g('gust_sd_mps')), inertia_scale=float(g('inertia_scale')))
             fs = float(g('firmware_failsafe_s'))
             # identical seeding to executive.World so a (n, seed) pair reproduces the v4 run's plant noise
-            self.bodies = {d: RigidBodyQuad(starts[d], q=self.q, link=LinkModel(**{**asdict(link), 'seed': self.seed * 100 + i}),
+            self.physics = str(g('physics')).strip().lower()
+            if self.physics not in ('plant', 'gazebo'):
+                raise ValueError("physics must be 'plant' or 'gazebo'")
+            Body = RigidBodyQuad
+            if self.physics == 'gazebo':
+                from swarm_v4.simulation.gz_physics import GzBody as Body
+            self.bodies = {d: Body(starts[d], q=self.q, link=LinkModel(**{**asdict(link), 'seed': self.seed * 100 + i}),
                                             mismatch=mm, seed=self.seed * 100 + i) for i, d in enumerate(self.ids)}
             for b in self.bodies.values():
                 b.failsafe_timeout_s = fs if fs > 0 else None
+            self.realism = None
+            if self.realism_cfg is not None:
+                self.realism = Realism(self.realism_cfg, self.ids, seed=self.seed)
+                if self.realism.on['physics']:
+                    for b in self.bodies.values():
+                        b.throttle_tau_s = float(self.realism_cfg['physics'].get('throttle_tau_s', 0.0))
+                        b.throttle_backlash_rc = float(self.realism_cfg['physics'].get('throttle_backlash_rc', 0.0))
+                        b.attitude_tau_s = float(self.realism_cfg['physics'].get('attitude_tau_s', 0.0))
+                self.get_logger().info(self.realism.summary() + f' ({self.realism_cfg["_path"]})')
+            self.gzs = None
+            if self.physics == 'gazebo':
+                from swarm_v4.simulation.gz_physics import GazeboSwarm
+                kind0 = str(g('viewer')).lower()
+                self.gzs = GazeboSwarm(self.bodies, self.ids, self.q, gui=kind0.startswith('gazebo') and kind0 != 'gazebo-direct',
+                                       log=self.get_logger().info, scene=self.scene)
             self.rng = np.random.default_rng(self.seed + 4242)
             self.baro_sigma = float(g('baro_sigma_m'))
             self.baro_rw = float(g('baro_bias_rw_m_sqrt_s'))
@@ -178,6 +215,8 @@ def main(args=None):
             self.show_paths = False
             self.desired_xyz = np.full((len(self.ids), 3), np.nan)    # latest /swarm/desired_trajectory, drone order
             kind = str(g('viewer')).lower()
+            if self.physics == 'gazebo' and kind.startswith('gazebo'):
+                kind = 'none'          # the Gazebo window is the physics world itself (opened by GazeboSwarm)
             if kind not in ('', 'none', 'false'):
                 try:
                     from .gazebo_viewer import GazeboScene
@@ -186,7 +225,7 @@ def main(args=None):
                     self.show_paths = bool(g('show_paths'))
                     self.viewer = make_viewer(kind, self.ids, self.vad, show_paths=self.show_paths,
                                               trail_len=int(g('trail_len')),
-                                              scene=GazeboScene(camera_height_m=float(g('camera_height_m'))))
+                                              scene=self.scene)
                     if self.show_paths:
                         # the viewer only DRAWS the controller's current reference (never feeds anything back)
                         self.create_subscription(MultiDOFJointTrajectory, '/swarm/desired_trajectory',
@@ -244,6 +283,10 @@ def main(args=None):
                 if arm and not b.armed:
                     b.armed = True
                     b.last_delivered_t = b.t
+                    if self.realism is not None:
+                        w = self.realism.on_arm(self.ids.index(d), b.t)
+                        if w is not None:
+                            b.link_down.append(w)
                     self.get_logger().info(f'{d} ARMED ({obj.get("source", "?")})')
                 elif not arm and b.armed:
                     b.armed = False
@@ -297,7 +340,10 @@ def main(args=None):
                                                       'gust_sd_mps': f.get('gust_sd', 0.0)})
                     f['_done'] = True
                 elif k == 'tilt_kick' and rel >= f['t0']:
-                    self.bodies[f['drone']].angles[0] += f['angle_rad']
+                    if self.gzs is not None:
+                        self.get_logger().warning('tilt_kick is not supported with physics:=gazebo (ignored)')
+                    else:
+                        self.bodies[f['drone']].angles[0] += f['angle_rad']
                     f['_done'] = True
                 elif k == 'baro_jump':
                     continue        # handled inside baro_cb (persistent offset)
@@ -328,8 +374,14 @@ def main(args=None):
                     self.paced_s += self.acc_t   # wait for the vision pipeline: simulated time pauses, as in v4
                     self.acc_t = 0.0
                     break
+                if self.realism is not None:
+                    bl = [self.bodies[d] for d in self.ids]
+                    for i, msg in self.realism.step(bl[0].t, self.dt, bl):
+                        self.get_logger().warning(f'{self.ids[i]} {msg}')
                 for b in self.bodies.values():
                     b.step(self.dt)
+                if self.gzs is not None:
+                    self.gzs.step(self.dt)        # Gazebo integrates; state written back into the bodies
                 self.sim_t_ros += self.dt
                 self.acc_t -= self.dt
                 steps += 1
@@ -469,12 +521,14 @@ def main(args=None):
                 self.tel_pub[d].publish(json_msg({
                     'drone_id': d, 'stamp': now, 'roll': float(b.angles[0]), 'pitch': float(b.angles[1]),
                     'yaw': float(b.angles[2]), 'armed': bool(b.armed),
-                    'link_ok': bool(b.t - b.last_delivered_t < 0.25), 'rc': [float(x) for x in b.rc]}))
+                    'link_ok': bool(b.t - b.last_delivered_t < 0.25), 'rc': [float(x) for x in b.rc],
+                    **(self.realism.telemetry(self.ids.index(d)) if self.realism is not None else {})}))
 
         def status_cb(self):
             ms = np.array(self.step_ms) if self.step_ms else np.zeros(1)
             self.status_pub.publish(json_msg({
-                'model': 'v4 RigidBodyQuad 6-DoF (PROVISIONAL parameters)',
+                'model': ('Gazebo DART rigid body + Pluto FC emulator (physics:=gazebo)' if self.gzs is not None
+                          else 'v4 RigidBodyQuad 6-DoF (PROVISIONAL parameters)'),
                 'armed': {d: b.armed for d, b in self.bodies.items()},
                 'on_ground': int(sum(b.on_ground for b in self.bodies.values())),
                 'max_tilt_deg': round(math.degrees(max(float(np.max(np.abs(b.angles[:2]))) for b in self.bodies.values())), 2),
@@ -491,6 +545,7 @@ def main(args=None):
                 'rc_transport_ms_max': round(float(np.max(self.rc_transport_ms)), 1) if self.rc_transport_ms else None,
                 'physics_tick_ms_p50': round(float(np.percentile(ms, 50)), 2),
                 'physics_tick_ms_p99': round(float(np.percentile(ms, 99)), 2),
+                **(self.realism.status() if self.realism is not None else {}),
                 **(self.viewer.stats() if self.viewer is not None and hasattr(self.viewer, 'stats') else {})}))
 
         def viewer_cb(self):
@@ -520,6 +575,8 @@ def main(args=None):
     finally:
         if node.viewer is not None:
             node.viewer.close()
+        if getattr(node, 'gzs', None) is not None:
+            node.gzs.close()
         node.destroy_node()
         rclpy.try_shutdown()
 

@@ -5,8 +5,9 @@ import pytest
 import yaml
 
 from swarm_v4.hardware import preflight
-from swarm_v4.hardware.config import (DRONES_ENV, SKIP_CALIBRATION_ENV, HardwareConfigError, load_hardware_config,
-                                      marker_table, selected_drones)
+from swarm_v4.hardware.config import (DRONES_ENV, SKIP_CALIBRATION_ENV, HardwareConfigError, build_config,
+                                      drone_summary, load_hardware_config, marker_table, selected_drones)
+from swarm_v4.hardware.rc_map import map_throttle
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCH = os.path.normpath(os.path.join(HERE, '..', '..', 'src', 'swarm_v4', 'launch', 'hardware_mission.launch.py'))
@@ -27,7 +28,8 @@ def write_cfg(tmp_path, drones=None):
 
 
 @pytest.mark.parametrize('raw, ids', [('', []), ('D1', ['D1']), ('d1', ['D1']), ('1', ['D1']), (' D1 , D3 ', ['D1', 'D3']),
-                                      ('D2,D2', ['D2']), ('D1;D4', ['D1', 'D4'])])
+                                      ('D2,D2', ['D2']), ('D1;D4', ['D1', 'D4']), ('1,2', ['D1', 'D2']),
+                                      ('4', ['D1', 'D2', 'D3', 'D4']), ('m2,m3', ['m2', 'm3']), (' M3 , m02 ', ['m3', 'm2'])])
 def test_parse_selection(raw, ids):
     assert selected_drones(raw) == ids
 
@@ -79,6 +81,75 @@ def test_preflight_cli_flag_sets_the_switch(tmp_path, monkeypatch):
     monkeypatch.setattr(preflight, 'check', lambda cfg, seconds, watch: seen.setdefault('cfg', cfg) is not None)
     assert preflight.main(['--config', write_cfg(tmp_path), '--drones', 'd1']) == 0
     assert list(seen['cfg']['drones']) == ['D1']
+
+
+# markers in write_cfg: D1..D4 carry 0..3
+def load_sel(tmp_path, monkeypatch, sel, drones=None):
+    monkeypatch.setenv(DRONES_ENV, sel)
+    return load_hardware_config(write_cfg(tmp_path, drones), require_complete=True)
+
+
+def test_count_form(tmp_path, monkeypatch):
+    assert list(load_sel(tmp_path, monkeypatch, '3')['drones']) == ['D1', 'D2', 'D3']
+    assert len(load_sel(tmp_path, monkeypatch, '4')['drones']) == 4
+    with pytest.raises(HardwareConfigError, match='D5 not in'):
+        load_sel(tmp_path, monkeypatch, '5')
+
+
+@pytest.mark.parametrize('sel', ['0', '11'])
+def test_count_out_of_range(sel):
+    with pytest.raises(HardwareConfigError, match=r'1\.\.10'):
+        selected_drones(sel)
+
+
+@pytest.mark.parametrize('sel,ips', [('m2,m3', ['10.0.0.3', '10.0.0.4']), ('m3,m2', ['10.0.0.4', '10.0.0.3']),
+                                     ('m3', ['10.0.0.4']), ('m2,m3,m0', ['10.0.0.3', '10.0.0.4', '10.0.0.1'])])
+def test_marker_form_renumbers_in_the_given_order(tmp_path, monkeypatch, sel, ips):
+    cfg = load_sel(tmp_path, monkeypatch, sel)
+    assert list(cfg['drones']) == [f'D{i + 1}' for i in range(len(ips))]
+    assert [e['ip'] for e in cfg['drones'].values()] == ips
+    assert list(marker_table(cfg)) == [int(t[1:]) for t in sel.split(',')]
+
+
+def test_marker_form_moves_all_settings_and_needs_no_other_ip(tmp_path, monkeypatch):
+    drones = {'D1': {'ip': None, 'marker_id': 2}, 'D2': {'ip': None, 'marker_id': 1},
+              'D3': {'ip': '10.0.0.7', 'marker_id': 3, 'roll_trim': -10, 'hover_throttle': 1660, 'throttle_max': 1880}}
+    e = load_sel(tmp_path, monkeypatch, 'm3', drones)['drones']['D1']
+    assert (e['ip'], e['marker_id'], e['roll_trim'], e['hover_throttle'], e['throttle_max']) == ('10.0.0.7', 3, -10, 1660, 1880)
+
+
+def test_marker_default_is_taken_from_the_listed_id(tmp_path, monkeypatch):
+    drones = {'D1': {'ip': '10.0.0.1'}, 'D2': {'ip': '10.0.0.2'}}          # markers 0 and 1 by default
+    cfg = load_sel(tmp_path, monkeypatch, 'm1', drones)
+    assert cfg['drones']['D1']['ip'] == '10.0.0.2' and cfg['drones']['D1']['marker_id'] == 1
+
+
+def test_marker_form_errors(tmp_path, monkeypatch):
+    with pytest.raises(HardwareConfigError, match=r'no drone with marker 9 .*markers there: 0, 1, 2, 3'):
+        load_sel(tmp_path, monkeypatch, 'm2,m9')
+    with pytest.raises(HardwareConfigError, match='twice'):
+        selected_drones('m2,m2')
+    with pytest.raises(HardwareConfigError, match='not both'):
+        selected_drones('m2,D1')
+
+
+def test_summary_line(tmp_path, monkeypatch):
+    assert drone_summary(load_sel(tmp_path, monkeypatch, 'm2,m3')) == 'drones: D1=marker 2 (10.0.0.3), D2=marker 3 (10.0.0.4)'
+
+
+def test_throttle_max_per_drone():
+    rc = build_config({'drones': {'D1': {}}})['rc']
+    rc['throttle'].update(mode='direct', min=1100, max=1940)
+    base = {'hover_throttle': 1900}
+    assert map_throttle(1600, rc, base) == 1940                              # default: the global limit
+    assert map_throttle(1600, rc, {**base, 'throttle_max': 1880}) == 1880
+    with pytest.raises(HardwareConfigError, match='throttle_max'):
+        build_config({'drones': {'D1': {'throttle_max': 900}}})
+
+
+def test_hardware_yaml_sets_no_throttle_max():
+    cfg = load_hardware_config(os.path.join(HERE, '..', '..', 'src', 'swarm_v4', 'config', 'hardware.yaml'))
+    assert all(e['throttle_max'] is None for e in cfg['drones'].values())
 
 
 def test_launch_and_compose_declare_the_switch():

@@ -1,4 +1,4 @@
-# Inter-IIT Drona Pluto swarm — standalone Python system (v4)
+# Drona Pluto swarm — standalone Python system (v4)
 
 One executable pure-Python package: simulated RGB-D camera → marker detection and depth reconstruction → GCS state
 estimation → swarm planner → cascaded PID with safety gate → delayed RC link → 6-DoF plant, supervised by an independent

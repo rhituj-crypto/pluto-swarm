@@ -331,3 +331,32 @@ def test_without_a_request_nothing_is_calibrated(rig):
     assert wait(lambda: link.snapshot().link_ok)
     time.sleep(0.3)
     assert link.snapshot().acc_cal is None and drone.acc_calibrations == 0
+
+
+# ------------------------------------------------------------------ 2026-12-04 tag backlog
+def test_backlog_skips_frames_but_keeps_the_link_and_queued_commands(rig):
+    drone, link = rig(link={'max_backlog_bytes': 300})
+    assert wait(lambda: link.snapshot().link_ok)
+    assert 0 <= link._backlog_bytes() < 300                       # real kernel queue on an idle loopback link
+    n0 = len(drone.rc_log)
+    link._backlog_bytes = lambda: 10_000                          # pretend a Wi-Fi stall left frames queued
+    link._pending_cmds.append(msp.set_command(msp.CMD_LAND))      # a one-shot command waiting to go out
+    time.sleep(0.3)
+    n1 = len(drone.rc_log)
+    assert n1 - n0 <= 2                                           # nothing new sent while backed up
+    s = link.snapshot()
+    assert s.backlog_skips >= 10 and s.connected                  # skipped, NOT disconnected
+    assert msp.CMD_LAND not in drone.commands                     # command kept, not dropped
+    link._backlog_bytes = lambda: 0                               # queue drained
+    assert wait(lambda: len(drone.rc_log) > n1 + 5)               # frames flow again at once
+    assert wait(lambda: msp.CMD_LAND in drone.commands)           # and the queued command went out
+
+
+def test_backlog_check_off_by_default(rig):
+    drone, link = rig()
+    assert link.max_backlog == 0
+    assert wait(lambda: link.snapshot().link_ok)
+    link._backlog_bytes = lambda: 10_000
+    n0 = len(drone.rc_log)
+    assert wait(lambda: len(drone.rc_log) > n0 + 5)               # old behaviour: always sends
+    assert link.snapshot().backlog_skips == 0

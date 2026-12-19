@@ -15,7 +15,7 @@ import json
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description='Inter-IIT swarm v4 standalone simulator (no ROS)')
+    p = argparse.ArgumentParser(description='Pluto swarm v4 standalone simulator (no ROS)')
     p.add_argument('--mode', choices=('mission', 'nominal', 'headon', 'planner', 'estimator', 'vision-ground',
                                       'full-flight'), default='mission')
     p.add_argument('--drones', type=int, default=4)

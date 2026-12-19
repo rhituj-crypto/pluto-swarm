@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
-# Inter IIT Swarm -- v4 full mission in ROS 2 (ground start, RGB-D perception, supervisor, landing).
+# Pluto Swarm -- v4 full mission in ROS 2 (ground start, RGB-D perception, supervisor, landing).
 #
 # USAGE
 #   ./run_v4_mission.sh [FLAGS] [launch args as key:=value ...]
 #
 # FLAGS (all optional)
-#   -n, --drones N       number of drones, 1..10                         (default 4)
-#       --task T         circle | line | both | comma list e.g. line,circle   (default circle)
-#       --wave S         seconds of travelling wave per formation        (default 10)
+#   -n, --drones N       number of drones, 1..10                         (default 4). 1-4 fly the real 3 x 3 m mission
+#                        (sim_mission.yaml / sim_mission_gazebo.yaml, both based on mission.yaml), camera fixed at 10 ft = 3.05 m), 5-10 fly a bigger arena with a higher camera:
+#                        5-6: 4.5 m / 5.55 m, 7-8: 6.0 m / 6.90 m, 9-10: 7.5 m / 8.25 m (sim_scaling_n6/_n8/sim_scaling.yaml)
+#                        Camera field of view 87 deg along y (the line axis) x 58 deg along x, image 720 x 1232 px
+#                        (launch args hfov_deg = x, fov_y_deg = y, image_width). At 3.05 m it sees x +-1.03 / y +-1.76 m
+#                        at the wave top, so the x fence is not fully in view for 1-4 drones.
+#       --task T         circle | line | both | comma list e.g. line,circle   (default line, as on hardware)
+#       --wave S         seconds of travelling wave per formation        (default 18, as on hardware)
 #       --seed N         ground layout + noise seed                      (default 3)
 #       --speed X        simulation speed: 0.5x, 1x, 1.5x, 2x ...  (0.05x..2x)   (default 1x = real time)
 #       --viewer V       3-D viewer: gazebo | pybullet | none (default gazebo; if Gazebo Harmonic is not installed the
-#                        default falls back to pybullet with a warning). Render only: the physics is always the v4
-#                        plant, so results are identical whichever window you watch
+#                        default falls back to pybullet with a warning). Render only: it does not change the physics
+#   PHYSICS              Gazebo (DART) rigid-body physics is the DEFAULT (since 2026-12-06; floor + drone-drone
+#                        collisions, 1-4 drones use config/sim_mission_gazebo.yaml). Our own 6-DoF plant: physics:=plant
+#                        Without Gazebo Harmonic installed the launch falls back to physics:=plant with a warning
 #       --gazebo         same as --viewer gazebo (Gazebo Harmonic window with paths, arena and camera; the default)
 #       --pybullet       same as --viewer pybullet (lightweight window, no Gazebo needed)
 #       --camera-mode M  rgbd | rgb (default rgbd, or env CAMERA_MODE). rgbd = depth camera pipeline, unchanged.
@@ -28,12 +35,15 @@
 #       --force          stop a simulation that is already running instead of refusing to start (or FORCE=1)
 #   -h, --help           this text
 # Anything written as key:=value is passed straight to the launch file (see launch/v4_mission.launch.py), e.g.
-#   hide_camera:=true  link_loss_prob:=0.1  wind_x:=0.5  vision_max_lag_s:=0.04
+#   hide_camera:=true  link_loss_prob:=0.1  wind_x:=0.5  vision_max_lag_s:=0.04  physics:=plant
 # DRONE PARAMETERS (speed, wave amplitude/period/wavelength, rotation, takeoff, landing, PID gains) live in
-#   src/swarm_v4/config/drone_params.yaml -- edit it, or point at a copy:  params_file:=/path/my_params.yaml
+#   src/swarm_v4/config/mission.yaml (shared with the real drones). The simulator flies files built on it:
+#   sim_mission.yaml (sim gains, physics:=plant), sim_mission_gazebo.yaml (Gazebo gains, the default physics) and the
+#   sim_scaling*.yaml files (bigger arena for 5-10 drones) -- or use another file:  params_file:=/path/my_params.yaml
 #
 # EXAMPLES
-#   ./run_v4_mission.sh                                     # 4 drones, circle, window, real time (1x)
+#   ./run_v4_mission.sh                                     # 4 drones, line, window, real time (1x)
+#   ./run_v4_mission.sh --task circle                       # 4 drones, circle
 #   ./run_v4_mission.sh --drones 1                          # a single drone
 #   ./run_v4_mission.sh --pybullet -n 6 --task both         # watch it in PyBullet instead of Gazebo
 #   ./run_v4_mission.sh --camera-mode rgb -n 4              # RGB-only camera pipeline
@@ -43,8 +53,11 @@
 #   ./run_v4_mission.sh -n 4 hide_camera:=true              # anti-leak test -> PREFLIGHT_REJECTED
 # The old positional form still works: ./run_v4_mission.sh DRONES TASK WAVE SEED GUI [key:=value ...]
 #
-# ONE SIMULATION AT A TIME: all runs share the same ROS topics. Starting a second run while one is still open (the
-# launch keeps running after the mission ends, until you press Ctrl-C) used to kill the first one silently; now the
+# END OF A RUN: the simulation shuts itself down ~3 s after the mission ends (report + logs written; since 2026-12-06).
+# To keep it open (e.g. to look at the Gazebo window) add exit_on_end:=false and press Ctrl-C when done.
+#
+# ONE SIMULATION AT A TIME: all runs share the same ROS topics. Starting a second run while one is still open (still
+# flying, or kept open with exit_on_end:=false) used to kill the first one silently; now the
 # script refuses and tells you which process is running. Use --force to stop it and start the new one.
 #
 # NOTE ON SPEED: the python RGB-D renderer + vision cost roughly 60-100 ms of wall time per frame. The simulation
@@ -52,7 +65,7 @@
 # slower (achieved_real_time_factor in /swarm/plant_status) and stays valid.
 set -e
 
-DRONES=4; TASK=circle; WAVE=10.0; SEED=3; GUI=true; VIEWER=""; SPEED=""; PATHS=""; TRAIL=""; RVIZ=""; IMGV=""; FAULTS=""
+DRONES=4; TASK=line; WAVE=18.0; SEED=3; GUI=true; VIEWER=""; SPEED=""; PATHS=""; TRAIL=""; RVIZ=""; IMGV=""; FAULTS=""
 FORCE="${FORCE:-0}"
 CAMERA_MODE="${CAMERA_MODE:-rgbd}"
 EXTRA=()
@@ -63,7 +76,7 @@ need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 
 if [ $# -gt 0 ] && [[ "$1" =~ ^[0-9]+$ ]]; then
   # legacy positional form: DRONES TASK WAVE SEED GUI [key:=value ...]
-  DRONES=${1:-4}; TASK=${2:-circle}; WAVE=${3:-10.0}; SEED=${4:-3}; GUI=${5:-true}
+  DRONES=${1:-4}; TASK=${2:-line}; WAVE=${3:-18.0}; SEED=${4:-3}; GUI=${5:-true}
   shift $(( $# < 5 ? $# : 5 )) || true
   EXTRA=("$@")
 else
@@ -116,7 +129,7 @@ fi
 # one simulation at a time (same ROS topics). Never kill a running one silently.
 RUNNING=$(pgrep -f "ros2 launch swarm_v4 v4_mission.launch.py" | tr '\n' ' ' | sed 's/ $//')
 if [ -n "$RUNNING" ] && [ "$FORCE" != 1 ]; then
-  die "another simulation is already running (pid $RUNNING). Press Ctrl-C in its terminal (the launch keeps running after the mission ends), or rerun with --force to stop it"
+  die "another simulation is already running (pid $RUNNING). Wait for it to end (it shuts down by itself after the mission) or press Ctrl-C in its terminal, or rerun with --force to stop it"
 fi
 
 LAUNCH_ARGS=("camera_mode:=$CAMERA_MODE")
@@ -163,7 +176,7 @@ echo " cached in ~/.ros/swarm_v4 afterwards; 'docker compose down -v' deletes th
 if [ "$GUI" = true ] && [ "${PATHS:-true}" = true ]; then
 echo " window legend: bright line = where each drone ACTUALLY went | dark line = DESIRED path | dark ball = target now"
 fi
-echo " the launch stays open after the mission ends: press Ctrl-C to finish before starting another run"
+echo " the simulation closes by itself ~3 s after the mission ends (exit_on_end:=false keeps it open until Ctrl-C)"
 echo "=========================================================="
 ros2 launch swarm_v4 v4_mission.launch.py drones:="$DRONES" task:="$TASK" wave_seconds:="$WAVE" \
     seed:="$SEED" gui:="$GUI" log_dir:="$RUN_DIR" "${LAUNCH_ARGS[@]}" "${EXTRA[@]}" 2>&1 | tee "$RUN_DIR/console.log"

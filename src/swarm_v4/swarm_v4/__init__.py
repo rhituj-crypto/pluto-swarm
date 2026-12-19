@@ -1,4 +1,4 @@
-"""swarm_v4: Inter IIT Pluto swarm v4 pipeline (simulation only).
+"""swarm_v4: Pluto swarm v4 pipeline (simulation only).
 
   nodes/       ROS 2 node wrappers (plant, camera, perception, estimator, executive, supervisor, metrics, logger)
   controller/  cascaded PID + coupled safety + FaultSupervisor (controller_node)

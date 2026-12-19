@@ -56,8 +56,8 @@ from swarm_v4.simulation.rigid_body import (
 from swarm_v4.simulation.ground_vision_audit import scattered_starts
 from swarm_v4.simulation.marker_vision import CameraConfig
 from swarm_v4.swarm_size import check_drone_count, min_pairwise_distance
-from swarm_v4.params import (load_params, mission_planner_kwargs, check_mission, controller_overrides,
-                             supervisor_overrides, takeoff as params_takeoff)
+from swarm_v4.params import (load_params, mission_planner_kwargs, check_mission, controller_overrides, mission_timing,
+                             supervisor_overrides, sim_params_path, start_area, spawn_bounds, takeoff as params_takeoff)
 
 START_T = 100.0
 FLOOR_TAGS = [(-2.6, -2.2), (2.6, -2.2), (-2.6, 2.2), (2.6, 2.2), (0.0, -2.7), (0.0, 2.7), (-2.7, 0.0), (2.7, 0.0)]
@@ -86,9 +86,9 @@ class MissionConfig:
     mismatch: PlantMismatch = field(default_factory=PlantMismatch)
     faults: tuple = ()
     hide_camera: bool = False  # anti-leak test: camera dark from t=0
-    takeoff_stagger_s: float = 0.60  # fallback only: config/drone_params.yaml `takeoff` wins when present
+    takeoff_stagger_s: float = 0.60  # fallback only: config/mission.yaml `takeoff` wins when present
     takeoff_speed_mps: float = 0.30  # fallback only (see above)
-    params_file: str = ''  # drone/mission parameter YAML ('' = config/drone_params.yaml, see swarm_v4/params.py)
+    params_file: str = ''  # drone/mission parameter YAML ('' = by drone count, see params.sim_params_path)
     baro_sigma_m: float = 0.02
     baro_bias_rw_m_sqrt_s: float = 0.004
     baro_lag_s: float = 0.10
@@ -162,7 +162,7 @@ class Mission:
                 n,
                 cfg.seed,
                 min_separation_m=cfg.min_start_sep_m,
-                xy_bounds=(-cfg.start_bounds, cfg.start_bounds, -cfg.start_bounds, cfg.start_bounds),
+                xy_bounds=spawn_bounds(load_params(sim_params_path(cfg.n, cfg.params_file)), cfg.start_bounds),
             )
         self.world = World(self.starts, self.q, cfg.link, cfg.mismatch, cfg.seed, cfg.firmware_failsafe_s)
         self.dic = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -269,11 +269,12 @@ class Mission:
         n = cfg.n
         q = self.q
         bodies = self.world.bodies
-        # drone/mission parameters: config/drone_params.yaml (same file and same mapping as the ROS nodes)
-        params = load_params(cfg.params_file)
+        # drone/mission parameters: config/mission.yaml, or sim_scaling.yaml for 5-10 drones (same file and same mapping as the ROS nodes)
+        params = load_params(sim_params_path(cfg.n, cfg.params_file))
         self.params = params
         climb, climb_accel, stagger = params_takeoff(params, speed=cfg.takeoff_speed_mps,
                                                      stagger=cfg.takeoff_stagger_s)
+        x0, x1, y0, y1 = start_area(params)
         pcfg = PlannerConfig(**mission_planner_kwargs(params))
         for note in check_mission(pcfg, cfg.tasks, params):
             self.events.append((0.0, 'WAVE_RAMP_ADJUSTED', note))
@@ -282,7 +283,8 @@ class Mission:
             width=int(cfg.image_size[0]), height=int(cfg.image_size[1]),
         )
         pcfg.camera_wave_bounds_xy = cam_cfg.visible_bounds(
-            pcfg.hover_z + pcfg.wave_amplitude, buffer_m=P.MARKER_SIDE_M * 0.7
+            pcfg.hover_z + pcfg.wave_amplitude,
+            buffer_m=P.MARKER_SIDE_M * mission_timing(params)['camera_view_buffer_frac'],   # same key as hardware
         )
         self.pcfg = pcfg
         planner = SwarmPlanner(pcfg)
@@ -306,7 +308,9 @@ class Mission:
             setattr(fusion.cfg, k_, v_)
         perception = P.RGBDMarkerPerception(self.est_cam, self.m2d)
         sup = FaultSupervisor(ids, SupervisorConfig(**supervisor_overrides(params)))
+        # simulation value, differs from mission_timing.takeoff_identity (hardware): IdentityMonitor defaults
         ident = P.IdentityMonitor(ids)
+        mt = mission_timing(params)
         self.planner = planner
         self.fusion = fusion
         self.sup = sup
@@ -454,17 +458,13 @@ class Mission:
                     ):
                         obs = {d: fused[d].position.copy() for d in ids}
                         mind = min_pairwise_distance([obs[d][:2] for d in ids], default=math.inf)
-                        within = all(
-                            pcfg.x_min + 0.30 < p[0] < pcfg.x_max - 0.30
-                            and pcfg.y_min + 0.30 < p[1] < pcfg.y_max - 0.30
-                            for p in obs.values()
-                        )
+                        within = all(x0 < p[0] < x1 and y0 < p[1] < y1 for p in obs.values())
                         grounded = all(abs(p[2]) < 0.08 for p in obs.values())
                         why = None
                         if mind < cfg.min_start_sep_m - 0.05:
                             why = f'PREFLIGHT_START_SPACING {mind:.3f}'
                         elif not within:
-                            why = 'PREFLIGHT_GROUND_GEOFENCE'
+                            why = f'PREFLIGHT_GROUND_GEOFENCE start x {x0:+.2f}..{x1:+.2f} y {y0:+.2f}..{y1:+.2f}'
                         elif not grounded:
                             why = 'PREFLIGHT_NOT_ON_GROUND'
                         else:
@@ -496,26 +496,32 @@ class Mission:
                         sup.request_land(now, fused, f'IDENTITY_MISMATCH {bad}')
                         self.events.append((rel, 'IDENTITY_MISMATCH', str(bad)))
                         phase = 'LAND'
-                    elif phase == 'TAKEOFF' and rel > 10 + stagger * n:
+                    # base_s = mission_timing.takeoff_timeout.base_s (same as hardware); the hardware extra_s /
+                    # per_drone_s ramp term is not used here: simulation value, differs from mission_timing.takeoff_timeout
+                    elif phase == 'TAKEOFF' and rel > mt['takeoff_timeout']['base_s'] + stagger * n:
                         sup.request_land(now, fused, 'TAKEOFF_TIMEOUT')
                         phase = 'LAND'
+                    # simulation value, differs from mission_timing.takeoff_altitude_band_m (hardware)
                     elif phase == 'TAKEOFF' and all(abs(fused[d].position[2] - pcfg.hover_z) < 0.10 for d in ids):
                         phase = 'SETTLE'
                         settle_since = None
                         self.events.append((rel, 'ALTITUDE_REACHED', ''))
                     if phase == 'SETTLE':
                         stable = all(
-                            np.linalg.norm(fused[d].velocity) < 0.14
-                            and np.linalg.norm(fused[d].position - np.array([*home[d], pcfg.hover_z])) < 0.13
+                            np.linalg.norm(fused[d].velocity) < mt['settle']['speed_m_s']
+                            and np.linalg.norm(fused[d].position - np.array([*home[d], pcfg.hover_z]))
+                            < mt['settle']['tol_m']
                             for d in ids
                         )
                         if stable:
                             settle_since = settle_since if settle_since is not None else now
-                            if now - settle_since > 0.5:
+                            if now - settle_since > mt['settle']['dwell_s']:
                                 phase = 'PLAN'
                         else:
                             settle_since = None
-                        if rel - (takeoff_t0 - START_T) > 25:
+                        # min_since_takeoff_s = same key as hardware; the hardware base_s + per_drone_s term after
+                        # ALTITUDE_REACHED is not used here: simulation value, differs from mission_timing.settle_timeout
+                        if rel - (takeoff_t0 - START_T) > mt['settle_timeout']['min_since_takeoff_s']:
                             sup.request_land(now, fused, 'SETTLE_TIMEOUT')
                             phase = 'LAND'
                 if phase == 'PLAN':

@@ -26,7 +26,7 @@ def fly_reference(cfg, z0=0.9, follow=True, dt=0.02, seconds=15.0):
 
 
 def test_descent_is_fast_high_and_slows_to_touchdown_speed():
-    c = SupervisorConfig()
+    c = SupervisorConfig(land_style='profile')
     a = fly_reference(c)
     t, zr, vz = a[:, 0], a[:, 1], a[:, 2]
     assert np.all(np.diff(zr) <= 1e-12)                                     # never climbs
@@ -39,11 +39,11 @@ def test_descent_is_fast_high_and_slows_to_touchdown_speed():
 
 
 def test_descent_starts_without_a_velocity_step():
-    a = fly_reference(SupervisorConfig())
+    a = fly_reference(SupervisorConfig(land_style='profile'))
     assert abs(a[0, 2]) < 0.01 and np.max(np.abs(np.diff(a[:, 2]))) < 0.02   # fades in, no jump between ticks
 
 
 def test_reference_never_runs_far_below_a_lagging_drone():
-    c = SupervisorConfig()
+    c = SupervisorConfig(land_style='profile')
     a = fly_reference(c, follow=False)                                      # drone stuck at 0.9 m
     assert a[:, 1].min() >= 0.9 - c.land_max_lead_m - 1e-9

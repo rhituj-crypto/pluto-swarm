@@ -40,6 +40,7 @@ def main(args=None):
             self.lines = 0
             self.write('/recorder/start', {'wall_time': time.strftime('%Y-%m-%d %H:%M:%S'), 'drones': self.ids,
                                            'config': str(g('config_json'))})
+            self.write_manifest(run_dir, str(g('config_json')))
             slow = ['/swarm/mission_status', '/swarm/supervisor_request', '/swarm/arm_cmd', '/swarm/plant_status',
                     '/camera/rgbd/status', '/swarm/perception/status', '/swarm/time_sync/status']
             fast = ['/swarm/control_status', '/swarm/supervisor_status', '/swarm/formation_status',
@@ -63,6 +64,23 @@ def main(args=None):
             self.prev = {}
             self.create_timer(1.0, self.flush)
             self.get_logger().info(f'recording to {self.path}')
+
+        def write_manifest(self, run_dir, config_json):
+            """2026-12-05 (tag dashboard3_111346): <run_dir>/manifest.json from the launch's config_json 'manifest'
+            (code revision, effective settings, camera mode, drone mapping). Never replaces an existing file."""
+            try:
+                manifest = (json.loads(config_json) if config_json else {}).get('manifest')
+            except (ValueError, AttributeError):
+                manifest = None
+            path = os.path.join(run_dir, 'manifest.json')
+            if not isinstance(manifest, dict) or os.path.exists(path):
+                return
+            try:
+                with open(path, 'x', encoding='utf-8') as fh:
+                    json.dump(manifest, fh, indent=2, default=str)
+                self.get_logger().info(f'run manifest written to {path}')
+            except OSError as exc:
+                self.get_logger().warning(f'run manifest not written: {exc}')
 
         def now(self):
             return self.get_clock().now().nanoseconds * 1e-9

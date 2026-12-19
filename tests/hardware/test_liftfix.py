@@ -59,7 +59,11 @@ def test_marker_that_never_rises_still_fails_after_no_rise_limit():
 
 def test_executive_node_uses_late_alone_ok():
     src = open(os.path.join(HERE, '..', '..', 'src', 'swarm_v4', 'swarm_v4', 'nodes', 'v4_executive_node.py')).read()
-    assert 'late_alone_ok=True' in src and "'SLOW_LIFTOFF'" in src
+    # 2026-12-04 (tag mvyaml): late_alone_ok comes from mission.yaml mission_timing.takeoff_identity (true)
+    assert "late_alone_ok=ti['late_alone_ok']" in src and "'SLOW_LIFTOFF'" in src
+    from swarm_v4 import params as P
+    p = P.load_params(os.path.join(HERE, '..', '..', 'src', 'swarm_v4', 'config', 'mission.yaml'))
+    assert P.mission_timing(p)['takeoff_identity']['late_alone_ok'] is True
 
 
 def fa(z_seq, phases, dt=0.1, add=20.0):
@@ -90,7 +94,7 @@ def test_floor_assist_off_by_default():
     assert fa([0.05, 0.05], ['TAKEOFF', 'TAKEOFF'], add=0.0) == [0.0, 0.0]
 
 
-@pytest.mark.parametrize('name', ['drone_params_d1_1m.yaml', 'drone_params_linex_1m.yaml', 'drone_params_circle_1m.yaml'])
+@pytest.mark.parametrize('name', ['mission.yaml', 'sim_scaling.yaml'])
 def test_hardware_files_floor_assist_20_base_offset_kept(name):
     o = PR.controller_overrides(PR.load_params(os.path.join(CFG, name)))
     assert o['floor_assist_rc'] == 20.0 and o['takeoff_base_offset_rc'] == -20.0

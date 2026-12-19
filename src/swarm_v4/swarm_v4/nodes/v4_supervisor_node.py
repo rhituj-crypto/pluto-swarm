@@ -26,7 +26,7 @@ import time
 import numpy as np
 
 from swarm_v4.controller.supervisor import FaultSupervisor, SupervisorConfig, SupervisorInput
-from swarm_v4.params import load_params, supervisor_overrides, summary as params_summary
+from swarm_v4.params import load_params, supervisor_overrides, summary as params_summary, timing_summary as params_timing_summary
 from .v4_common import EstimateCache, make_traj_msg, read_traj_msg, json_msg
 
 GATED_PHASES = ('TAKEOFF', 'SETTLE', 'ACQUIRE', 'RECOVERY', 'WAVE', 'COMPLETE', 'HOLD', 'LAND')
@@ -62,7 +62,7 @@ def main(args=None):
                          # vertical loop then use the camera-based estimate). For a depth camera + a Pluto whose
                          # firmware altitude drifts metres while armed on the ground (2026-11-19 logs).
                          ('use_baro', True),
-                         ('params_file', '')]:   # '' = config/drone_params.yaml (landing, perception-loss timings)
+                         ('params_file', '')]:   # '' = config/mission.yaml (landing, perception-loss timings)
                 self.declare_parameter(k, v)
             g = lambda k: self.get_parameter(k).value
             self.ids = sorted(g('drone_ids'))
@@ -74,6 +74,10 @@ def main(args=None):
                                       'rc_per_mps2': float(g('rc_per_mps2')), 'rc_per_rad': float(g('rc_per_rad'))})
             self.sup = FaultSupervisor(self.ids, cfg)
             self.get_logger().info(params_summary(params))
+            for line in params_timing_summary(params):          # 2026-12-04 (tag mvyaml): effective values, once
+                self.get_logger().info('effective ' + line)
+            self.get_logger().info('effective supervisor: ' + ' '.join(
+                f'{k}={v}' for k, v in sorted(supervisor_overrides(params).items())))
             self.est = EstimateCache(self.ids)
             self.last_det = {d: None for d in self.ids}
             self.det_pos = {}

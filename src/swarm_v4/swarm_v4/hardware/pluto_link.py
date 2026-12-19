@@ -33,8 +33,11 @@ time.monotonic().
 """
 from __future__ import annotations
 
+import fcntl
 import select
 import socket
+import struct
+import termios
 import threading
 import time
 from collections import deque
@@ -89,6 +92,7 @@ class LinkSnapshot:
     rc_rejected: int = 0
     schedule: str = 'free'             # link.schedule of this link ('free' or 'williams')
     slot_late: int = 0                 # williams: sends more than SLOT_LATE_S after their slot
+    backlog_skips: int = 0             # frames not sent because the socket still held max_backlog_bytes (tag backlog)
     send_gap_p50_ms: float | None = None   # gaps between this link's last ~250 sends
     send_gap_max_ms: float | None = None
     last_error: str | None = None
@@ -121,6 +125,10 @@ class PlutoLink:
         self.reconnect_s = float(link['reconnect_s'])
         self.send_timeout = float(link['send_timeout_s'])
         self.link_ok_timeout = float(link['link_ok_timeout_s'])
+        # 2026-12-04 (tag backlog, on request): during a Wi-Fi stall TCP queues every 20 ms frame and delivers them late in
+        # a burst. With max_backlog_bytes > 0 a tick is SKIPPED while the socket still holds more than that many unsent /
+        # unacknowledged bytes, so after the stall the drone gets the newest sticks at once (0 = off, old behaviour).
+        self.max_backlog = int(link.get('max_backlog_bytes', 0) or 0)
         self.aux = (int(rc['aux1']), int(rc['aux2']), int(rc['aux3']))
         self.arm_value, self.disarm_value = int(rc['arm_value']), int(rc['disarm_value'])
         self.idle_throttle = int(rc['idle_throttle'])
@@ -165,7 +173,8 @@ class PlutoLink:
         self._alt = None
         self._analog = None
         self._sent = ()
-        self._n = dict(packets_sent=0, replies=0, reconnects=0, send_errors=0, rc_rejected=0, slot_late=0)
+        self._n = dict(packets_sent=0, replies=0, reconnects=0, send_errors=0, rc_rejected=0, slot_late=0,
+                       backlog_skips=0)
         self._last_error = None
         self._acc = None                      # accelerometer calibration progress (see request_acc_calibration)
         self._acc_win = deque(maxlen=200)     # (monotonic, roll_deg, pitch_deg) firmware attitude while calibrating
@@ -303,6 +312,7 @@ class PlutoLink:
                 reconnects=self._n['reconnects'], parse_errors=self._parser.errors,
                 send_errors=self._n['send_errors'], rc_rejected=self._n['rc_rejected'],
                 schedule='free' if self.slot_clock is None else 'williams', slot_late=self._n['slot_late'],
+                backlog_skips=self._n['backlog_skips'],
                 last_error=self._last_error, events=list(self._events))
             if len(self._send_ts) > 2:
                 ts = list(self._send_ts)
@@ -546,8 +556,22 @@ class PlutoLink:
         if was and why != 'stopped':
             self.log('warn', f'{self.drone_id}: link down: {why}')
 
+    def _backlog_bytes(self) -> int:
+        """Bytes the kernel still holds for this socket (unsent + unacknowledged; Linux TIOCOUTQ). 0 if unknown."""
+        sock = self._sock
+        if sock is None:
+            return 0
+        try:
+            return struct.unpack('i', fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, struct.pack('i', 0)))[0]
+        except (OSError, ValueError, AttributeError):
+            return 0
+
     def _send_tick(self, now) -> bool:
-        roll, pitch, throttle, yaw, aux4, _state = self._channels(now)
+        roll, pitch, throttle, yaw, aux4, _state = self._channels(now)   # state machine runs every tick
+        if self.max_backlog > 0 and self._backlog_bytes() > self.max_backlog:
+            with self._lock:
+                self._n['backlog_skips'] += 1        # older frames still queued: do not add this one (tag backlog)
+            return True                              # one-shot commands stay queued for the next real send
         channels = (roll, pitch, throttle, yaw, *self.aux, aux4)
         data = bytearray(msp.set_raw_rc(*channels))
         with self._lock:

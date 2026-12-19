@@ -587,7 +587,7 @@ class DroneLocalization:
             sample[f'predicted_{axis}_m'] = position[i] if record['predicted'] else None
             sample[f'kalman_v{axis}_m_s'] = velocity[i] if velocity is not None else None
 
-    def panel(self, image, event, health, fps, diagnostic_drops, now):
+    def panel(self, image, event, health, fps, diagnostic_drops, now, flight=None):
         if image is None:
             image = np.zeros((480,640,3),np.uint8)
 
@@ -612,17 +612,24 @@ class DroneLocalization:
             for record in event['drones']:
                 xyz = record['position_m']
                 label = 'CG XYZ' if record['mount_configured'] else 'Marker XYZ'
+                vel = record['velocity_m_s']
+                if flight is not None and xyz is not None and flight.point(xyz) is not None:
+                    # 2026-12-04 (tag flightaxes): the flight system's axes (hardware.yaml mount), as the drones fly
+                    xyz, label, vel = flight.point(xyz), 'FLIGHT XYZ', flight.vector(vel)
                 if xyz is None and record['camera_position_m'] is not None:
                     xyz, label = record['camera_position_m'], 'CAM XYZ'
                 detection = 'READ' if record['decoded'] else 'UNSEEN'
                 depth = ('OK' if record['depth_confirmed'] else '--' if record['camera_depth_m'] is None else 'CHECK')
-                rpy = (vector(record['rpy_deg'],1) if record['orientation_valid'] else
+                rpy_v = record['rpy_deg']
+                if flight is not None and rpy_v is not None and flight.yaw_deg() is not None:
+                    rpy_v = [rpy_v[0], rpy_v[1], ((rpy_v[2] + flight.yaw_deg() + 180.) % 360.) - 180.]   # flight yaw
+                rpy = (vector(rpy_v,1) if record['orientation_valid'] else
                        'HELD' if record['orientation_held'] else '--' if record['mount_configured'] else 'mount unset')
                 sigma = scalar(None if record['sigma_m'] is None else record['sigma_m']*1000,1)
                 lines += [
                     f"ID {record['id']} {detection} {record['status']} | {label} {vector(xyz)} m",
                     f"   RPY {rpy} | CG H {scalar(record['drone_center_height_m'])} m | Tag H {scalar(record['marker_height_m'])} m",
-                    f"   V {vector(record['velocity_m_s'],1)} m/s | Depth {depth} {scalar(record['camera_depth_m'])} m | sigma {sigma} mm",
+                    f"   V {vector(vel,1)} m/s | Depth {depth} {scalar(record['camera_depth_m'])} m | sigma {sigma} mm",
                 ]
         footer = np.zeros((368,image.shape[1],3),np.uint8)
         for i,line in enumerate(lines):

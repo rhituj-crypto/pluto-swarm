@@ -13,7 +13,7 @@ Pluto, a real webcam or real Wi-Fi.** RC signs, gains, throttle mapping and all 
 | estimator, executive, supervisor, controller, clock sync | unchanged nodes | run on the system clock |
 
 Code: `swarm_v4/hardware/` (ROS-free library), `swarm_v4/nodes/{pluto_bridge,hw_vision,hw_recorder}_node.py`,
-`launch/hardware_mission.launch.py`, `config/hardware.yaml`, `config/drone_params_hardware.yaml`, `tests/hardware/`.
+`launch/hardware_mission.launch.py`, `config/hardware.yaml`, `config/mission.yaml`, `tests/hardware/`.
 
 ## 2. Running
 
@@ -107,10 +107,11 @@ answers a sync probe only after a real MSP exchange with that drone, so the "syn
 
 ## 5. Mission parameters for the small arena
 
-`drone_params_hardware.yaml` adds an `arena:` section (new, optional in `params.py`): the planner arena, controller
+`mission.yaml` has an `arena:` section (new, optional in `params.py`): the planner arena, controller
 geofence and supervisor area are derived from it. Without the section the built-in 6 m arena is unchanged.
-Hover is 0.65 m with a 0.10 m wave because a 70 degree lens 2.74 m up sees only about +-0.8 m in y at that height.
-Drones must start at least 0.30 m inside the arena edges and 0.45 m apart.
+Current values (mission.yaml): 3 x 3 m floor, geofence x +-2.0 / y +-1.5, hover 1.0 m with a 0.20 m wave, start area
+x +-1.50 / y +-1.20 (`preflight.start_inset_*`); drones start at least `mission.min_start_sep_m` apart (hardware.yaml).
+(Originally, with a 70 degree webcam 2.74 m up: hover 0.65 m, 0.10 m wave.)
 
 Changes to shared nodes (defaults keep the simulation's behaviour):
 

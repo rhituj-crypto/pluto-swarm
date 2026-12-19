@@ -1,0 +1,190 @@
+{
+  "controller": {
+    "derivative_filter_tau_s": 0.06,
+    "floor_assist_rc": 20.0,
+    "floor_row_free_below_m": 0.3,
+    "ground_effect_rc": [
+      [
+        0.1,
+        -30.0
+      ],
+      [
+        0.25,
+        -15.0
+      ],
+      [
+        0.4,
+        0.0
+      ]
+    ],
+    "hard_sep": 0.36,
+    "int_accel_limit_xy": 0.6,
+    "int_accel_limit_z": 0.8,
+    "max_accel_xy": 1.2,
+    "max_accel_z": 1.0,
+    "max_accel_z_down": 1.6,
+    "max_tilt_rad": 0.17453292519943295,
+    "max_vel": 0.35,
+    "max_xyz": [
+      2.0,
+      1.5,
+      2.0
+    ],
+    "min_xyz": [
+      -2.0,
+      -1.5,
+      0.42000000000000004
+    ],
+    "nominal_sep": 0.36,
+    "outer_hz": 25.0,
+    "pos_ki": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "pos_kp": [
+      2.0,
+      2.0,
+      0.8
+    ],
+    "relift_push_rc": 40.0,
+    "sink_catch_kv": 0.8,
+    "takeoff_az_smoothing_s": 0.2,
+    "takeoff_base_offset_rc": -20.0,
+    "vel_kd": [
+      0.2,
+      0.2,
+      0.4
+    ],
+    "vel_ki": [
+      0.3,
+      0.3,
+      0.5
+    ],
+    "vel_kp": [
+      1.25,
+      1.25,
+      1.2
+    ],
+    "yaw_kp": 1.7,
+    "yaw_rate_max": 0.7
+  },
+  "planner": {
+    "accel_max": 1.2,
+    "acquisition_accel_max": 0.3,
+    "acquisition_schedule": "parallel",
+    "acquisition_velocity_max": 0.18,
+    "actual_prediction_horizon_s": 0.15,
+    "boundary_margin": 0.22,
+    "boundary_margin_xy": 0.0,
+    "camera_wave_bounds_xy": null,
+    "control_lead_s": 0.06,
+    "downwash_dz_m": 0.8,
+    "downwash_xy_m": 0.33,
+    "enable_local_phase_sync": true,
+    "grid_step_m": 0.18,
+    "hover_z": 1.0,
+    "line_angle_deg": 0.0,
+    "line_center_xy": [
+      0.0,
+      -0.05
+    ],
+    "local_exp_gain": 3.5,
+    "local_max_offset_s": 0.15,
+    "local_speed_fraction": 0.24,
+    "local_speed_slew_per_s": 0.55,
+    "localization_timeout_s": 0.2,
+    "max_astar_nodes": 2500,
+    "max_planner_gap_s": 0.3,
+    "max_sigma_m": 0.13,
+    "max_start_speed_m_s": 0.15,
+    "min_circle_radius_m": 0.85,
+    "n_max": 10,
+    "n_min": 1,
+    "nominal_spacing": 0.75,
+    "path_validation_dt_s": 0.025,
+    "phase_dt_cap_s": 0.1,
+    "physical_sep_m": 0.4,
+    "planning_clearance_m": 0.52,
+    "reaction_time_s": 0.05,
+    "recovery_group_stop_s": 1.6,
+    "recovery_hold_z": true,
+    "recovery_local_s": 0.8,
+    "recovery_settle_dwell_s": 0.35,
+    "rotation_period_s": 24.0,
+    "rotation_ramp_s": 5.0,
+    "runtime_gate_pad_m": 0.06,
+    "safety_body_radius_m": 0.11313708498984762,
+    "safety_cbf_k1": 2.0,
+    "safety_cbf_k2": 2.0,
+    "safety_clearance_m": 0.15,
+    "safety_early_margin_m": 0.1,
+    "safety_extra_delay_s": 0.02,
+    "safety_preview_s": 0.4,
+    "safety_reference_lead_s": 0.15,
+    "safety_relative_brake_m_s2": 0.7,
+    "safety_replan_margin_m": 0.025,
+    "safety_sigma_factor": 3.0,
+    "safety_speed_buffer_s": 0.0,
+    "safety_track_kd": 1.35,
+    "safety_track_kp": 0.85,
+    "safety_unplanned_closing_m_s": 0.08,
+    "safety_velocity_damping": 2.2,
+    "safety_velocity_warning_m_s": 0.09,
+    "safety_z_accel_max": 0.5,
+    "sep_soft_debounce_s": 0.1,
+    "settle_dwell_s": 0.5,
+    "settle_speed_m_s": 0.2,
+    "settle_tol_m": 0.15,
+    "slot_margin_m": 0.1,
+    "tracking_abort_m": 0.52,
+    "tracking_pause_m": 0.3,
+    "tracking_slow_m": 0.075,
+    "transition_gap_s": 0.25,
+    "velocity_max": 0.35,
+    "wave_amplitude": 0.2,
+    "wave_cycles": 1.0,
+    "wave_period_s": 6.0,
+    "wave_ramp_s": 3.0,
+    "wave_z_lead_s": 0.0,
+    "x_max": 2.0,
+    "x_min": -2.0,
+    "y_max": 1.5,
+    "y_min": -1.5,
+    "z_max": 2.22,
+    "z_min": 0.2
+  },
+  "supervisor": {
+    "area": [
+      -2.0,
+      2.0,
+      -1.5,
+      1.5
+    ],
+    "batt_land_v": 3.5,
+    "batt_warn_v": 3.6,
+    "coast_s": 0.4,
+    "hard_sep_m": 0.35,
+    "hold_gap_s": 0.9,
+    "hold_timeout_s": 6.0,
+    "jump_m": 0.6,
+    "land_max_lead_m": 0.12,
+    "land_sink_mps": 0.22,
+    "land_slowdown_height_m": 0.25,
+    "land_start_ramp_s": 0.8,
+    "land_touchdown_sink_mps": 0.08,
+    "link_loss_hold_s": 0.3,
+    "link_loss_land_s": 1.0,
+    "lost_gap_s": 1.5,
+    "max_sigma_m": 0.15,
+    "sep_r_z_m": 0.5,
+    "thrust_margin_mps2": 0.45,
+    "touchdown_dwell_s": 0.4,
+    "touchdown_speed_mps": 0.05,
+    "touchdown_z_m": 0.08,
+    "z_range": [
+      -0.1,
+      2.02
+    ]
+  }
+}

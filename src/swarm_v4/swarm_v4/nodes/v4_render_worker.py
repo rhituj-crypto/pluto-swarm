@@ -16,6 +16,8 @@ from dataclasses import replace
 import numpy as np
 
 _SIM = None
+_STATIC = {}          # static floor layer per band (Scene.static_count / static_key), simfast
+_POOL = None          # standard-normal pool for RGB / depth noise, simfast
 
 
 def init_worker(intr_kwargs, C, tilt_rotvec, cv_threads=1):
@@ -24,6 +26,9 @@ def init_worker(intr_kwargs, C, tilt_rotvec, cv_threads=1):
     cv2.setNumThreads(int(cv_threads))     # N workers x all-core OpenCV threads would oversubscribe the CPU
     from swarm_v4.simulation.rgbd_camera import Intrinsics, CameraPose, RGBDCameraSim
     _SIM = RGBDCameraSim(Intrinsics(**intr_kwargs), CameraPose(np.asarray(C, float), np.asarray(tilt_rotvec, float)))
+    global _POOL
+    n = int(_SIM.intr.width * _SIM.intr.height * 1.5)
+    _POOL = np.random.default_rng(int.from_bytes(__import__('os').urandom(4), 'little')).standard_normal(n, dtype=np.float32)
 
 
 def ping():
@@ -52,8 +57,9 @@ def render_band(scene, r0, r1, render_seed, noise_kwargs, noise_seed):
     t0 = time.perf_counter()
     H = _SIM.intr.height
     a, b = max(0, r0 - 1), min(H, r1 + 1)          # 1-row halo for the 3x3 edge-dropout neighbourhood
-    bgr, depth = _band_view(a, b).render(scene, seed=int(render_seed))
-    depth = DepthNoiseModel(**noise_kwargs).apply(depth, np.random.default_rng(int(noise_seed)))
+    bgr, depth = _band_view(a, b).render(scene, seed=int(render_seed), static_cache=_STATIC.setdefault((a, b), {}),
+                                         noise_pool=_POOL)
+    depth = DepthNoiseModel(**noise_kwargs).apply(depth, np.random.default_rng(int(noise_seed)), noise_pool=_POOL)
     return bgr[r0 - a:r1 - a], depth[r0 - a:r1 - a], (time.perf_counter() - t0) * 1e3
 
 

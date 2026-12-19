@@ -1,7 +1,6 @@
 # v3 → v4: audit findings and repairs
 
-Source audit: the adversarial review of `InterIIT_Swarm_Integrated_GroundVision_6DoF_FullSource_v3.zip`
-(Claude Docs report https://claude.ai/artifact/5NdnrtzMCyKZFa1DukVP4F). The auditor's original scripts and raw results are
+Source audit: the adversarial review of the v3 full source (integrated ground vision + 6-DoF). The auditor's original scripts and raw results are
 preserved unchanged in `diagnostics/audit_original/` and `validation/baseline_audit_original/`. Nothing there was edited.
 
 | Area | Failure in v3 | v4 repair | Where | Evidence |

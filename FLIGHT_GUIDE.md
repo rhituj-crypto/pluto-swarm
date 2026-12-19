@@ -11,10 +11,11 @@ This code has never flown a real Pluto. Treat every flight as a test.
 | What | File |
 |---|---|
 | Drone IP, camera, RC signs/gains, trims | `~/pluto-swarm-sim/src/swarm_v4/config/hardware.yaml` |
-| PID gains, hover height, wave size | `~/pluto-swarm-sim/src/swarm_v4/config/drone_params_hardware.yaml` |
+| PID gains, hover height, wave size | `~/pluto-swarm-sim/src/swarm_v4/config/mission.yaml` |
 
 Edit with `nano <file>` (Ctrl+O Enter = save, Ctrl+X = exit), or from Windows Notepad via the `\\wsl.localhost\...` path.
-No rebuild is ever needed after editing these files. Just restart the launch.
+After editing, restart the launch. If `install/` is a copy and not a symlink install, the launch defaults read the COPY: rebuild
+(`colcon build --packages-select swarm_v4 --base-paths src`) or pass the files with `params_file:=` / `hardware_config:=`.
 
 Already set for you:
 * `camera.token: 'pluto'`  -> the web page shows LAND and KILL buttons at  http://localhost:8080/?token=pluto
@@ -125,9 +126,9 @@ Check:
 Before every flight: full battery, props guarded, tether (light string to the floor/weight, ~1 m), clear area,
 nobody under it, a second person on KILL if possible.
 
-For the first flights make the mission gentle — in `drone_params_hardware.yaml`:
-* `wave: amplitude_m: 0.05`   (was 0.10)  or 0.0 for pure hover
-* keep `hover_height_m: 0.65`
+For the first flights make the mission gentle — in `mission.yaml`:
+* `wave: amplitude_m: 0.05`   (default 0.20)  or 0.0 for pure hover
+* set `hover_height_m: 0.65`  (default 1.00)
 
 Fly (short mission):
 ```bash
@@ -153,13 +154,13 @@ One change per flight. Write every change down.
 Move to section 9 only when it climbs cleanly and hovers with small drift.
 
 ---------------------------------------------------------------------------------------------------------------------
-## 9. PID tuning (drone_params_hardware.yaml, section `pid:`)
+## 9. PID tuning (mission.yaml, section `pid:`)
 
 Rules: ONE number per flight, change by 20–25 %, keep x and y equal, fresh battery for comparisons.
 
 Defaults:
 ```
-pos_kp: [2.0, 2.0, 1.1]      vel_kp: [1.25, 1.25, 1.9]     vel_ki: [0.15, 0.15, 0.45]
+pos_kp: [2.0, 2.0, 0.80]     vel_kp: [1.25, 1.25, 1.2]     vel_ki: [0.30, 0.30, 0.50]
 vel_kd: [0.2, 0.2, 0.4]      derivative_filter_tau_s: 0.06  yaw_kp: 1.7
 ```
 Order:

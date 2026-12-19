@@ -14,7 +14,7 @@ import pytest
 from swarm_v4.controller.core import Config, Heading, Reference, State, SwarmController
 
 T = 100.0
-HW_FENCE = dict(min_xyz=(-1.152, -0.847, 0.42), max_xyz=(1.152, 0.847, 1.38))  # 3-drone site (drone_params_d1_1m)
+HW_FENCE = dict(min_xyz=(-1.152, -0.847, 0.42), max_xyz=(1.152, 0.847, 1.38))  # an earlier 3-drone site
 GE = ((0.10, -70.0), (0.20, -38.0), (0.30, -12.0), (0.40, 0.0))
 
 

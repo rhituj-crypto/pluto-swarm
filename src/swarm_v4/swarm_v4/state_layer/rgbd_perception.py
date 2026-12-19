@@ -11,6 +11,8 @@ COORDINATE CONVENTIONS  see swarm_v4/simulation/rgbd_camera.py (OpenCV optical f
 CALIBRATION (all run on rendered images; they validate the algorithms, NOT a real lens):
   calibrate_intrinsics    cv2.calibrateCamera over rendered chessboard views (tilted, spread over the FOV)
   calibrate_extrinsics    cv2.solvePnP over surveyed floor ArUco tags (known world x,y at z=0)
+  calibrate_extrinsics_tape  cv2.solvePnP over the 8 corners of the floor TAPE SQUARE (arena edge), no floor tags
+                          (2026-12-06, tag tapecal: the ROS simulation's default, like the real rig's tape origin)
   calibrate_depth_bias    median(measured floor depth - expected floor depth) over several frames
 Floor depth cannot observe a depth SCALE error; that stays unobserved and is reported as such.
 
@@ -217,6 +219,150 @@ def calibrate_extrinsics(sim, intr_est: Intrinsics, tag_xy, tag_side=0.24, first
         sigma_xy_m=float(sig_xy),
         sigma_z_m=0.008,
         diag=dict(tag_observations=found, rms_reproj_px=rms, tags=len(tag_xy)),
+    )
+
+
+# ------------------------------------------------------------------ floor tape square (tag tapecal) ------------------
+TAPE_COLOUR = (245, 245, 245)       # white tape (the real arena: 3 x 3 m white-tape square, hardware.yaml arena)
+TAPE_WIDTH_M = 0.05                 # assumed tape width (not measured on the real rig)
+
+
+def tape_square_scene(half_x, half_y, width=TAPE_WIDTH_M, colour=TAPE_COLOUR, z=0.001):
+    """Floor tape square: four strips of `width`, centred on the rectangle edges x = +-half_x, y = +-half_y
+    (north/south strips run the full length incl. the corners, east/west strips fill in between)."""
+    w2 = width / 2
+    qs = [Quad(np.array([0.0, s * half_y, z]), np.eye(3), half_x + w2, w2, None, colour, f'tape_{n}')
+          for s, n in ((1, 'north'), (-1, 'south'))]
+    qs += [Quad(np.array([s * half_x, 0.0, z]), np.eye(3), w2, half_y - w2, None, colour, f'tape_{n}')
+           for s, n in ((1, 'east'), (-1, 'west'))]
+    return Scene(qs)
+
+
+def _tape_ring_lines(pts, outward_shift_px):
+    """pts: one closed boundary of the tape ring (undistorted, in pixel units). The 4 sides of its quadrilateral as
+    fitted lines (point, direction), each moved outward_shift_px away from the ring centre: the contour runs on the
+    tape pixels, half a pixel inside the true edge."""
+    hull = cv2.convexHull(pts.astype(np.float32))
+    peri = cv2.arcLength(hull, True)
+    approx = None
+    for eps in np.linspace(0.005, 0.1, 40):
+        a = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(a) == 4:
+            approx = a.reshape(4, 2).astype(float)
+            break
+    if approx is None:
+        return None
+    ctr = approx.mean(0)
+    lines = []
+    for i in range(4):
+        a, b = approx[i], approx[(i + 1) % 4]
+        d = b - a
+        L = np.linalg.norm(d)
+        u = d / L
+        nrm = np.array([-u[1], u[0]])
+        rel = pts - a
+        s, dist = rel @ u, np.abs(rel @ nrm)
+        sel = (s > 0.08 * L) & (s < 0.92 * L) & (dist < max(3.0, 0.02 * L))     # the side without its corners
+        if sel.sum() < 20:
+            return None
+        vx, vy, x0, y0 = cv2.fitLine(pts[sel].astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        p, dv = np.array([x0, y0], float), np.array([vx, vy], float)
+        n_out = np.array([-dv[1], dv[0]])
+        if n_out @ (p - ctr) < 0:
+            n_out = -n_out
+        lines.append((p + outward_shift_px * n_out, dv))
+    return lines
+
+
+def _line_corners(lines):
+    out = []
+    for i in range(4):
+        (p1, d1), (p2, d2) = lines[i - 1], lines[i]
+        t = np.linalg.solve(np.array([d1, -d2]).T, p2 - p1)
+        out.append(p1 + t[0] * d1)
+    return np.array(out)
+
+
+def _by_angle(c):
+    m = c.mean(0)
+    return c[np.argsort(np.arctan2(c[:, 1] - m[1], c[:, 0] - m[0]))]
+
+
+def calibrate_extrinsics_tape(sim, intr_est: Intrinsics, half_x, half_y, width=TAPE_WIDTH_M, seed=0, frames=3,
+                              nominal_R_cw=NADIR):
+    """Camera pose from the floor tape square only (no floor tags). Returns EstimatedCamera (no depth bias yet).
+    Rendered floor with the tape (frames averaged) -> white-tape mask (brighter than the local floor) -> outer and inner
+    boundary of the tape ring -> undistorted with the ESTIMATED lens -> 4 fitted sides each -> 8 corners with known
+    world x,y (z = 0) -> solvePnP. A square fixes the axes only modulo 90 deg (as on the real rig): of the corner
+    orders that fit, the pose closest to the nominal mount orientation (nadir, image x = world x) is taken."""
+    scene = tape_square_scene(half_x, half_y, width)
+    acc = None
+    for f in range(frames):
+        bgr, _ = sim.render(scene, seed=seed + f)
+        gi = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        acc = gi if acc is None else acc + gi
+    g = np.clip(acc / frames, 0, 255).astype(np.uint8)
+    bg = cv2.medianBlur(g, 31).astype(np.int16)
+    mask = ((g.astype(np.int16) - bg) > 40).astype(np.uint8)
+    cnts, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    outers = [i for i in range(len(cnts)) if hier[0][i][3] < 0]
+    if not outers:
+        raise RuntimeError('tape calibration: no tape pixels in the image')
+    outer_i = max(outers, key=lambda i: cv2.contourArea(cnts[i]))
+    holes = [i for i in range(len(cnts)) if hier[0][i][3] == outer_i]
+    if not holes:
+        raise RuntimeError('tape calibration: the tape square is not closed in the image')
+    inner_i = max(holes, key=lambda i: cv2.contourArea(cnts[i]))
+    H, W = g.shape
+    oc = cnts[outer_i].reshape(-1, 2)
+    if oc[:, 0].min() <= 1 or oc[:, 1].min() <= 1 or oc[:, 0].max() >= W - 2 or oc[:, 1].max() >= H - 2:
+        raise RuntimeError('tape calibration: the tape square touches the image border (not fully in view)')
+    f_px = float(intr_est.fx)
+    rings = []
+    for idx, shift in ((outer_i, +0.5), (inner_i, -0.5)):
+        pix = cnts[idx].reshape(-1, 1, 2).astype(np.float64)
+        und = cv2.undistortPoints(pix, intr_est.K, intr_est.D).reshape(-1, 2) * f_px
+        lines = _tape_ring_lines(und, shift)
+        if lines is None:
+            raise RuntimeError('tape calibration: could not fit the 4 tape sides')
+        rings.append(_by_angle(_line_corners(lines)) / f_px)
+    w2 = width / 2
+    signs = ((1, 1), (-1, 1), (-1, -1), (1, -1))
+    wo = np.array([[sx * (half_x + w2), sy * (half_y + w2), 0.0] for sx, sy in signs])
+    wi = np.array([[sx * (half_x - w2), sy * (half_y - w2), 0.0] for sx, sy in signs])
+    img = np.vstack(rings)
+    K1, D0 = np.eye(3), np.zeros(5)
+    best = None
+    for direction in (1, -1):
+        for start in range(4):
+            perm = [(start + direction * k) % 4 for k in range(4)]
+            obj = np.vstack([wo[perm], wi[perm]])
+            ok, rv, tv = cv2.solvePnP(obj, img, K1, D0, flags=cv2.SOLVEPNP_ITERATIVE)
+            if not ok:
+                continue
+            ok, rv, tv = cv2.solvePnP(obj, img, K1, D0, rv, tv, True, cv2.SOLVEPNP_ITERATIVE)
+            pr, _ = cv2.projectPoints(obj, rv, tv, K1, D0)
+            rms = float(np.sqrt(np.mean(np.sum((pr.reshape(-1, 2) - img) ** 2, -1)))) * f_px
+            R = rot_vec(rv.ravel())
+            C = -(R.T @ tv.ravel())
+            if C[2] <= 0 or rms > 3.0:
+                continue
+            ang = math.degrees(float(np.linalg.norm(cv2.Rodrigues(R @ nominal_R_cw.T)[0])))
+            if best is None or ang < best[0]:
+                best = (ang, R, C, rms)
+    if best is None:
+        raise RuntimeError('tape calibration: no consistent camera pose from the tape corners')
+    _, R_cw, C, rms = best
+    sig_xy = max(0.004, 0.3 * C[2] / intr_est.fx)
+    return EstimatedCamera(
+        intr_est,
+        C,
+        R_cw,
+        0.0,
+        sigma_xy_m=float(sig_xy),
+        sigma_z_m=0.008,
+        diag=dict(method='tape', tape_corners=8, rms_reproj_px=rms, tape_half_m=[float(half_x), float(half_y)],
+                  tape_width_m=float(width), nominal_offset_deg=float(best[0])),
     )
 
 

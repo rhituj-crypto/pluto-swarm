@@ -16,3 +16,16 @@ Dockerfile
 docker-compose.yml
 .dockerignore
 rosgraph.png
+# tag netcam (2026-12-05): keep logs, venvs, backups and node_modules out of the image (~3 GB, and private data).
+# The camera tracker SOURCE (d455f_aruco/d455f_aruco_ros2/*.py, < 1 MB) stays in: the image runs it for vision:=netcam.
+logs/
+**/logs/
+**/.venv*/
+d455f_aruco/**/ros2/build*/
+d455f_aruco/**/ros2/install*/
+d455f_aruco/**/ros2/log*/
+d455f_aruco/**/__pycache__/
+dashboard/node_modules/
+Drone_Battery_Modelling/
+**/*.bak_*
+ping.txt

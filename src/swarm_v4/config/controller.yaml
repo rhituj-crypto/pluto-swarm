@@ -2,7 +2,7 @@ swarm_cascaded_controller:
   ros__parameters:
     drone_ids: [D1, D2, D3, D4]
     # Multirate PID: velocity + safety + RC at publish_hz (50 Hz). The position-loop rate (pid.outer_hz), the PID
-    # gains and the speed/accel/tilt limits live in config/drone_params.yaml.
+    # gains and the speed/accel/tilt limits live in config/mission.yaml.
     publish_hz: 50.0
     max_inner_gap_s: 0.050  # reject a callback gap instead of clipping dt
     max_outer_gap_s: 0.160

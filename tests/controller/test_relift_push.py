@@ -24,7 +24,7 @@ def test_simulator_default_is_off():
 
 
 def test_flight_config_sets_40():
-    p = PR.load_params(os.path.join(CFG, 'drone_params_d1_1m.yaml'))
+    p = PR.load_params(os.path.join(CFG, 'mission.yaml'))
     assert Config(**PR.controller_overrides(p)).relift_push_rc == 40.0
 
 
@@ -105,7 +105,15 @@ def _src(name):
 
 
 def test_executive_take_off_limits_loosened():
+    # 2026-12-04 (tag mvyaml): the numbers moved to mission.yaml mission_timing; the code uses the keys, the values are unchanged
     s = _src('v4_executive_node.py')
-    assert 'ramp_s + self.stagger * self.n + 12 + 6 * self.n' in s
-    assert 'no_rise_after_s=15.0' in s
-    assert re.search(r"now - self\.takeoff_t0 > 25 and \(self\.settle_t0 is None or now - self\.settle_t0 > 15 \+ 3 \* self\.n\)", s)
+    assert "ramp_s + self.stagger * self.n + tt['extra_s'] + tt['per_drone_s'] * self.n" in s
+    assert "no_rise_after_s=ti['no_rise_s']" in s
+    assert "now - self.takeoff_t0 > st['min_since_takeoff_s']" in s and "st['base_s'] + st['per_drone_s'] * self.n" in s
+    from swarm_v4 import params as P
+    mt = P.mission_timing(P.load_params(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src',
+                                                     'swarm_v4', 'config', 'mission.yaml')))
+    assert (mt['takeoff_timeout']['extra_s'], mt['takeoff_timeout']['per_drone_s']) == (12.0, 6.0)
+    assert mt['takeoff_identity']['no_rise_s'] == 15.0
+    assert (mt['settle_timeout']['min_since_takeoff_s'], mt['settle_timeout']['base_s'],
+            mt['settle_timeout']['per_drone_s']) == (25.0, 15.0, 3.0)

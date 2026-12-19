@@ -16,8 +16,8 @@ setup(
         (os.path.join('share', package_name, 'models', 'pluto_1_2', 'meshes'), glob('models/pluto_1_2/meshes/*')),
     ],
     install_requires=['setuptools', 'numpy', 'scipy', 'pyyaml'], zip_safe=True,
-    maintainer='Inter IIT Swarm Team', maintainer_email='swarm@example.invalid',
-    description='Inter IIT Pluto swarm: v4 pipeline (RGB-D perception, GCS fusion, mission executive, supervisor, cascaded PID, 6-DoF plant). SIMULATION ONLY.',
+    maintainer='Pluto Swarm Team', maintainer_email='swarm@example.invalid',
+    description='Pluto swarm: v4 pipeline (RGB-D perception, GCS fusion, mission executive, supervisor, cascaded PID, 6-DoF plant). SIMULATION ONLY.',
     license='MIT',
     entry_points={'console_scripts': [
         'v4_plant_node = swarm_v4.nodes.v4_plant_node:main',

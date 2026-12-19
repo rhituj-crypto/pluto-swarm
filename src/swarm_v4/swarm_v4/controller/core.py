@@ -235,7 +235,7 @@ class Config:
     # Ground effect: throttle offset (RC counts, preview space) vs estimated height, piecewise linear [(z, counts)].
     # On hardware a Pluto needs ~88 counts less than its 1 m hover throttle at 0.05-0.15 m and ~35 less at 0.15-0.30 m
     # (61 lift-offs, live_20261129_16* - 19*): every lift-off shot up at 0.5-1.3 m/s against a 0.15 m/s reference.
-    # () = off (the simulated plant has no ground effect). Set per site in drone_params (takeoff.ground_effect_rc).
+    # () = off (the simulated plant has no ground effect). Set per site in mission.yaml (takeoff.ground_effect_rc).
     ground_effect_rc: tuple = ()
     ground_effect_phases: tuple = ('TAKEOFF', 'SETTLE', 'HOLD')
     ground_effect_land_fade_s: float = 2.0  # in LAND the offset fades out (landing behaviour unchanged after 2 s)
@@ -262,6 +262,37 @@ class Config:
     floor_assist_rc: float = 0.0
     floor_assist_until_m: float = 0.20
     floor_assist_fade_s: float = 0.5
+    # 2026-12-05 (tag d3assist, on request): per-drone overrides of floor_assist_rc / floor_assist_until_m, keyed by drone
+    # id (hardware.yaml drones.Dn.floor_assist_rc / floor_assist_until_m, passed by the hardware launch). Empty = global.
+    # For D3 (marker 3): hops to 0.21 m, the +20 switches off at 0.20 m and it falls back to 0.10-0.17 m (020200, 021056).
+    floor_assist_rc_overrides: dict = field(default_factory=dict)
+    floor_assist_until_overrides: dict = field(default_factory=dict)
+    # 2026-12-03 (tag lift4, on request): re-arm the floor assist when a drone that had passed floor_assist_until_m falls
+    # back below this height in TAKEOFF / SETTLE / HOLD (a hop that fell back lost the +20 for good: D3, 8 flights 21:06-22:55).
+    # 0 = off (old latch).
+    floor_assist_rearm_below_m: float = 0.0
+    # 2026-12-03 (tag lift4, on request): adaptive floor push. In TAKEOFF / SETTLE a drone below floor_push_below_m whose
+    # reference is >= floor_push_gap_m above it for floor_push_delay_s is STUCK: it gets extra throttle that grows at
+    # floor_push_rate_rc_s up to floor_push_max_rc. Once it is at/above floor_push_below_m (or not stuck) it fades out at
+    # floor_push_max_rc / floor_push_fade_s per second. NOT moved into the integrator. A drone that lifts normally (~1 s)
+    # never gets it (the ramp is only 0.15 m above a drone still on the floor ~1.6 s after the ramp starts, + the delay).
+    # The re-lift push (relift_rc) counts against it: push = max(0, floor push - relift). 0 = off.
+    floor_push_max_rc: float = 0.0
+    floor_push_rate_rc_s: float = 40.0
+    floor_push_below_m: float = 0.15
+    floor_push_gap_m: float = 0.15
+    floor_push_delay_s: float = 0.5
+    floor_push_fade_s: float = 0.5
+    floor_push_reset_above_m: float = 0.30  # the stuck delay starts again only after the drone flew above this
+    # 2026-12-03 (tag lift4, on request): fold the ground-effect table change into the height integrator while a drone
+    # climbs in TAKEOFF / SETTLE, but only out of POSITIVE integrator (trim wound up on the floor, which also cancelled the
+    # table's -30) and never below 0; the folded amount is given back if the drone sinks into the zone again. Without it
+    # a drone stuck on the floor kept that trim AND lost the -30 on the way up -> overshoot (223418 1.27 m, 225517 ~2 m).
+    ground_effect_fold: bool = False
+    # 2026-12-03 (tag lift4, on request): where the height integrator would wind down at takeoff_down_windup_gain
+    # (TAKEOFF / first settle_slow_windup_s of SETTLE), it winds down at FULL rate while the drone is more than this above
+    # its target AND still climbing (vz > 0). 0 = off (always the slow rate there).
+    takeoff_full_down_windup_above_m: float = 0.0
     # 2026-12-01 (on request): re-lift push. A drone that has flown above relift_arm_z_m and then drops below
     # relift_trigger_z_m (any phase except LAND) gets +relift_push_rc throttle counts as feed-forward (on top of the
     # controller's +75 cap) until it is back above relift_release_z_m, then faded out over relift_fade_s. One episode
@@ -779,6 +810,8 @@ class SwarmController:
         self.last_base_off: Optional[float] = None  # F2 take-off base offset applied on the previous tick; not reset()
         self.relift: Dict[str, dict] = {}  # re-lift push state per drone (relift_rc); cleared by a full reset()
         self.floor_assist: Dict[str, dict] = {}  # floor assist state per drone (floor_assist_rc); cleared by a full reset()
+        self.floor_push: Dict[str, dict] = {}  # adaptive floor push state per drone (floor_push_rc); cleared by a full reset()
+        self.ge_fold: Dict[str, dict] = {}  # ground-effect fold state per drone (ground_effect_fold); cleared by a full reset()
 
     # Resets controller integrators, loop timing, and held state (optionally retaining hover trim).
     def reset(self, keep_trim: bool = False):
@@ -798,6 +831,8 @@ class SwarmController:
             self.last_good_t = None
             self.relift.clear()
             self.floor_assist.clear()
+            self.floor_push.clear()
+            self.ge_fold.clear()
         self.last_phase = None
 
     def _forget_drone(self, d):
@@ -831,7 +866,8 @@ class SwarmController:
     def floor_assist_rc(self, d, z, phase, now):
         """Floor assist in RC counts for drone d at height z (see floor_assist_rc). Safe to call more than once per tick."""
         c = self.cfg
-        add = float(c.floor_assist_rc)
+        add = float(c.floor_assist_rc_overrides.get(d, c.floor_assist_rc))               # tag d3assist
+        until = float(c.floor_assist_until_overrides.get(d, c.floor_assist_until_m))
         if add <= 0.0 or z is None or now is None or not math.isfinite(float(z)):
             return 0.0
         z, now = float(z), float(now)
@@ -839,17 +875,78 @@ class SwarmController:
         if phase == 'LAND':
             st.update(lifted=None, last=0.0)
             return 0.0
+        if (st['lifted'] is not None and c.floor_assist_rearm_below_m > 0.0
+                and phase in ('TAKEOFF', 'SETTLE', 'HOLD') and z < c.floor_assist_rearm_below_m):
+            st['lifted'] = None                              # fell back to the floor: assist on again (tag lift4)
         if st['lifted'] is None:
             if phase not in ('TAKEOFF', 'SETTLE', 'HOLD'):
                 st['last'] = 0.0
                 return 0.0
-            if z <= c.floor_assist_until_m:
+            if z <= until:
                 st['last'] = add
                 return add
             st['lifted'] = now
         k = 1.0 - (now - st['lifted']) / c.floor_assist_fade_s if c.floor_assist_fade_s > 0 else 0.0
         st['last'] = add * k if k > 0.0 else 0.0
         return st['last']
+
+    def floor_push_rc(self, d, z, phase, now, ref_z=None):
+        """Adaptive floor push in RC counts for drone d (see floor_push_max_rc). Call once per drone per tick.
+        Before the re-lift push is subtracted (step() does that)."""
+        c = self.cfg
+        top = float(c.floor_push_max_rc)
+        if top <= 0.0 or z is None or now is None or not math.isfinite(float(z)):
+            return 0.0
+        z, now = float(z), float(now)
+        st = self.floor_push.setdefault(d, {'v': 0.0, 'stuck': None, 't': None})
+        dt = 0.0 if st['t'] is None else max(0.0, min(now - st['t'], 0.2))
+        st['t'] = now
+        fade = (top / c.floor_push_fade_s) * dt if c.floor_push_fade_s > 0 else top
+        ok_phase = phase in ('TAKEOFF', 'SETTLE')
+        stuck = (ok_phase and z < c.floor_push_below_m and ref_z is not None and math.isfinite(float(ref_z))
+                 and float(ref_z) - z >= c.floor_push_gap_m)
+        if stuck:
+            if st['stuck'] is None:
+                st['stuck'] = now
+            grow_dt = min(dt, now - st['stuck'] - c.floor_push_delay_s)   # growth starts exactly at the delay
+            if grow_dt > 0.0:
+                st['v'] = min(top, st['v'] + c.floor_push_rate_rc_s * grow_dt)
+        else:
+            st['v'] = max(0.0, st['v'] - fade)
+            # the stuck timer survives a hop up to reset height (kept >= below + 0.15 m, tag pushA)
+            reset_z = max(c.floor_push_reset_above_m, c.floor_push_below_m + 0.15)
+            if not ok_phase or z > reset_z or z < c.floor_push_below_m:
+                st['stuck'] = None          # (low but not stuck = ramp not started / HOLD; a hop keeps the timer)
+        return st['v']
+
+    def _ge_fold_step(self, d, z, phase):
+        """ground_effect_fold: move a climb-out change of the ground-effect table into the height integrator (tag lift4)."""
+        c = self.cfg
+        if not c.ground_effect_fold or not c.ground_effect_rc or c.vel_ki[2] <= 0 or z is None:
+            return
+        g = self._ground_effect_table(z, phase)          # phase-independent part is fine: only used in TAKEOFF / SETTLE
+        st = self.ge_fold.setdefault(d, {'g': None, 'folded': 0.0})
+        if phase not in ('TAKEOFF', 'SETTLE') or not math.isfinite(g):
+            st['g'] = None
+            if phase == 'LAND':
+                st['folded'] = 0.0
+            return
+        prev, st['g'] = st['g'], g
+        if prev is None or g == prev or d not in self.int_v:
+            return
+        k = c.rc_per_mps2_thrust * c.vel_ki[2]            # RC counts per unit of integrator state
+        iz_rc = float(self.int_v[d][2]) * k
+        dg = g - prev                                      # > 0: climbing out (table -> 0), < 0: sinking back
+        if dg > 0:
+            take = min(dg, max(0.0, iz_rc))
+            st['folded'] += take
+            iz_rc -= take
+        else:
+            back = min(-dg, st['folded'])
+            st['folded'] -= back
+            iz_rc += back
+        lim = c.int_accel_limit_z * c.rc_per_mps2_thrust
+        self.int_v[d][2] = float(np.clip(iz_rc, -lim, lim)) / k
 
     def relift_rc(self, d, z, phase, now, ref_z=None):
         """Re-lift push in RC counts for drone d at height z (see relift_push_rc). Call once per drone per tick.
@@ -1164,11 +1261,13 @@ class SwarmController:
         ev = {}
         saturated = {}
         z_block = {}  # height integrator held this tick (conditional anti-windup, z axis)
+        full_down = {}  # tag lift4: full-rate down-windup this tick
         fresh_outer = set()
         for d in ids:
             r = refs[d]
             p = pos_d[d]
             v = states[d].v
+            self._ge_fold_step(d, float(p[2]), phase)       # tag lift4 (no-op unless ground_effect_fold)
             # Predicted execution reference at r.stamp. Small <70ms mismatch
             # adjusted by local Taylor model, without changing phase identity.
             tau = t_exec - r.stamp
@@ -1228,6 +1327,10 @@ class SwarmController:
             ep[d] = position_error
             ev[d] = velocity_error
             saturated[d] = sat_v or sat_a
+            # tag lift4: above the target by more than takeoff_full_down_windup_above_m and still climbing -> the
+            # height integrator winds down at full rate even where it would use takeoff_down_windup_gain
+            full_down[d] = bool(c.takeoff_full_down_windup_above_m > 0
+                                and position_error[2] < -c.takeoff_full_down_windup_above_m and float(v[2]) > 0.0)
         # ---- coupled safety + RC mapping; a per-drone mapping failure excludes that drone and retries -------------
         while True:
             obstacles = [o for o in (self._obstacle(d, states.get(d), now, t_exec) for d in sorted(excluded)) if o]
@@ -1245,13 +1348,19 @@ class SwarmController:
                 commands = {}
                 relift = {d: self.relift_rc(d, pos_d[d][2], phase, now,
                                             float(refs[d].p[2]) if d in refs else None) for d in ids}
+                fpush = {d: max(0.0, self.floor_push_rc(d, pos_d[d][2], phase, now,
+                                                        float(refs[d].p[2]) if d in refs else None) - relift[d])
+                         for d in ids}
+                for d in ids:
+                    if d in self.floor_push:
+                        self.floor_push[d]['last'] = fpush[d]
                 for i, d in enumerate(ids):
                     hd = headings[d]
                     self.held_yaw.setdefault(d, hd.yaw)
                     try:
                         commands[d] = self._command(
                             d, safe[i], hd.yaw, self.held_yaw[d],
-                            self.ground_effect_rc(pos_d[d][2], phase, now) + relift[d]
+                            self.ground_effect_rc(pos_d[d][2], phase, now) + relift[d] + fpush[d]
                             + self.floor_assist_rc(d, pos_d[d][2], phase, now),
                         )
                     except ValueError as ex:
@@ -1291,7 +1400,7 @@ class SwarmController:
                 new_v = decay * iv
                 if not z_block[d]:
                     ez = float(ev[d][2])
-                    if slow_down_windup and ez < 0.0:   # 2026-12-01: TAKEOFF + first settle_slow_windup_s of SETTLE
+                    if slow_down_windup and ez < 0.0 and not full_down[d]:   # 2026-12-01: TAKEOFF + first settle_slow_windup_s of SETTLE
                         ez *= c.takeoff_down_windup_gain
                     new_v[2] = float(np.clip(iv[2] + ez * dt, -ilim_v[2], ilim_v[2]))
                 else:
@@ -1317,7 +1426,7 @@ class SwarmController:
                 # 2026-12-01: also in SETTLE. A drone reaches +-0.10 m mid-leap, the phase flips to SETTLE and the integrator
                 # learned -70 counts during the overshoot -> dip to 0.29 m (live_20261201_071306). Limited to the first
                 # settle_slow_windup_s of SETTLE because the hover task holds in SETTLE for the whole hover.
-                if slow_down_windup and ev_i[2] < 0.0:
+                if slow_down_windup and ev_i[2] < 0.0 and not full_down[d]:
                     # 2026-11-30 (live_20261130_000717): a drone that leaps ahead of the climb ramp wound the height
                     # integrator negative and then sagged 15 cm below 1 m for ~5 s in SETTLE. In TAKEOFF it winds down
                     # only at this fraction of the rate (a persistent excess thrust is still learned, a leap is not);
@@ -1356,6 +1465,7 @@ class SwarmController:
                 else {},
                 'relift_rc': {d: round(v['last'], 1) for d, v in self.relift.items() if 'last' in v},
                 'floor_assist_rc': {d: round(v['last'], 1) for d, v in self.floor_assist.items()},
+                'floor_push_rc': {d: round(v.get('last', 0.0), 1) for d, v in self.floor_push.items()},
             }
         )
         return Result('SAFE_CANDIDATE', commands, diagnostics=diag, excluded=dict(excluded))

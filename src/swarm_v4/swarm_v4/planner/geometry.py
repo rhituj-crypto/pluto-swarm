@@ -140,10 +140,10 @@ def _formation_fits(slots, center, radius, task: str, cfg: PlannerConfig) -> boo
 
 
 def _fixed_line(starts: np.ndarray, cfg: PlannerConfig, spacing: float) -> tuple[Formation, np.ndarray]:
-    """LINE with a configured pose (2026-12-01, hardware): angle cfg.line_angle_deg (90 = along world y), centre
-    cfg.line_center_xy. No angle / centre search; the same arena, camera-view and spacing checks as the search, and a
-    clear error if the fixed line does not fit. Only the drone->slot assignment is optimised (Hungarian)."""
-    angle = math.radians(90.0 if cfg.line_angle_deg is None else float(cfg.line_angle_deg))
+    """LINE with a configured pose: angle cfg.line_angle_deg (0 = along world x, the default; 90 = along world y), centre
+    cfg.line_center_xy (default (0, 0)). No angle / centre search; the same arena, camera-view and spacing checks as the
+    search, and a clear error if the fixed line does not fit. Only the drone->slot assignment is optimised (Hungarian)."""
+    angle = math.radians(0.0 if cfg.line_angle_deg is None else float(cfg.line_angle_deg))
     center = np.array([0.0, 0.0] if cfg.line_center_xy is None else [float(v) for v in cfg.line_center_xy])
     slots = line_slots(center, angle, len(starts), spacing, cfg.hover_z)
     why = _formation_misfit(slots, center, 0.0, 'line', cfg)
@@ -194,6 +194,8 @@ def choose_formation(starts: np.ndarray, task: str, cfg: PlannerConfig,
 
     centroid = np.mean(starts[:, :2], axis=0)
     arena_center = np.array([(cfg.x_min + cfg.x_max) / 2, (cfg.y_min + cfg.y_max) / 2])
+    if task == 'circle' and cfg.circle_center_xy is not None:
+        arena_center = np.array([float(v) for v in cfg.circle_center_xy])     # preferred centre instead of the arena's
     if preferred_angle is not None:
         angles = np.array([preferred_angle])
     else:

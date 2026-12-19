@@ -89,14 +89,18 @@ class PlannerConfig:
     # (simulation / legacy). Hardware params set 0.0: the x/y limit is the arena edge (fixed 3 x 3 m fence); z keeps
     # boundary_margin, so the z limits (0.42..2.00 m on hardware) are unchanged.
     boundary_margin_xy: float | None = None
-    # 2026-12-01: fixed LINE pose (task 'line' only; circle unchanged). None = search angles / centres (simulation).
-    # Hardware: angle 90 deg (line along world y) centred at (0, camera.mount_y_m); no search, fails if it does not fit.
+    # Fixed LINE pose (task 'line' only). Both None = search angles / centres. If either is set there is no search and
+    # planning fails when the line does not fit: angle 0 deg = along world x (the default when only the centre is set),
+    # 90 = along world y; centre default (0, 0).
     line_angle_deg: float | None = None
     line_center_xy: tuple | None = None
     # 2026-12-01 (on request): lower bound for the AUTO circle radius (m); 0 = off. The auto radius is
     # spacing/(2 sin(pi/n)) + 0.03 = 0.405 m for 2 drones at 0.75 m spacing -> slots 0.81 m apart, too close to the
     # runtime hard separation (~0.55-0.61 m): ACTUAL_SEPARATION_EMERGENCY, landed (live_20261201_132555).
+    # Use: the nominal radius; it grows automatically only if N drones need more room.
     min_circle_radius_m: float = 0.0
+    # Preferred circle centre (task 'circle' only). None = the arena centre. Same search around it as before.
+    circle_center_xy: tuple | None = None
     # v4: extra inset applied ONLY to formation slots / orbit (not to start positions). The controller geofence is
     # +-2.78 m, equal to this arena minus boundary_margin, so a slot on the arena edge sits ON the geofence and the
     # tier-1 gate cannot be satisfied (found by the 9-drone LINE failure). Default 0 keeps legacy behaviour.
@@ -146,6 +150,9 @@ class PlannerConfig:
     settle_tol_m: float = 0.09
     settle_speed_m_s: float = 0.10
     settle_dwell_s: float = 0.5
+    # Wave start gate for task 'circle'. None = settle_tol_m / settle_speed_m_s (see start_gate()).
+    circle_settle_tol_m: float | None = None
+    circle_settle_speed_m_s: float | None = None
     localization_timeout_s: float = 0.20
     max_sigma_m: float = 0.065
     # Optional calibrated camera-visible XY rectangle at maximum wave height.
@@ -199,6 +206,10 @@ class PlannerConfig:
         assert math.isfinite(self.min_circle_radius_m) and self.min_circle_radius_m >= 0
         assert self.line_center_xy is None or (len(self.line_center_xy) == 2
                                                and all(math.isfinite(float(v)) for v in self.line_center_xy))
+        assert self.circle_center_xy is None or (len(self.circle_center_xy) == 2
+                                                 and all(math.isfinite(float(v)) for v in self.circle_center_xy))
+        assert all(v is None or (math.isfinite(v) and v > 0)
+                   for v in (self.circle_settle_tol_m, self.circle_settle_speed_m_s))
         assert self.velocity_max > 0 and self.accel_max > 0
         assert self.hover_z-self.wave_amplitude > self.z_min+self.boundary_margin
         assert self.hover_z+self.wave_amplitude < self.z_max-self.boundary_margin
@@ -225,6 +236,16 @@ class PlannerConfig:
         # Never let an unverified sketch *reduce* the original hard separation.
         return max(self.physical_sep_m,
                    self.safety_clearance_m+2*self.safety_body_radius_m)
+
+    # (position tolerance m, speed limit m/s) every drone must meet before the wave of this task starts.
+    def start_gate(self, task: str | None) -> tuple[float, float]:
+        tol, speed = self.settle_tol_m, self.settle_speed_m_s
+        if task == 'circle':
+            if self.circle_settle_tol_m is not None:
+                tol = self.circle_settle_tol_m
+            if self.circle_settle_speed_m_s is not None:
+                speed = self.circle_settle_speed_m_s
+        return tol, speed
 
     # x/y inset of the in-flight arena limit (boundary_margin unless boundary_margin_xy is set).
     def xy_margin(self) -> float:

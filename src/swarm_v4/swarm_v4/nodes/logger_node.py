@@ -109,6 +109,10 @@ def main(args=None):
                                          lambda m, d=d: self.on_health(d, m), 10)
             self.create_subscription(MultiDOFJointTrajectory, '/swarm/desired_trajectory', self.on_ref, 10)
             self.create_subscription(String, '/swarm/formation_status', self.on_phase, 10)
+            # the v4 executive's own outcome (COMPLETED / FAULT_LANDING_COMPLETED / TIMEOUT ...): the v4 pipeline goes
+            # WAVE -> LAND and never publishes a COMPLETE formation status (2026-12-06, tag reviewfix)
+            self.mission_outcome = None
+            self.create_subscription(String, '/swarm/mission_status', self.on_mission, 10)
             self.create_subscription(String, '/swarm/control_status', self.on_ctrl, 10)
             self.create_subscription(String, '/swarm/metrics', lambda m: self._j(m, 'metrics'), 10)
             self.create_subscription(String, '/swarm/plant_status', self.on_plant, 10)
@@ -204,6 +208,14 @@ def main(args=None):
             self.ref = {n: np.array([t.translation.x, t.translation.y, t.translation.z])
                         for n, t in zip(m.joint_names, m.points[0].transforms)}
             self.ref_t = self.now()
+
+        def on_mission(self, m):
+            try:
+                out = json.loads(m.data).get('outcome')
+            except (ValueError, AttributeError):
+                return
+            if out and out != 'RUNNING':
+                self.mission_outcome = str(out)
 
         def on_phase(self, m):
             try:
@@ -376,7 +388,9 @@ def main(args=None):
                 flags.append(f'HOLD_USED({self.hold_count})')
             if self.phase_stats.get('REPLAN_REQUIRED', {}).get('n') or self.replan_msgs:
                 flags.append('REPLAN_REQUIRED_SEEN')
-            if 'COMPLETE' in seen and self.left_arena_t is None:
+            if self.mission_outcome and self.mission_outcome != 'COMPLETED':
+                flags.append(f'OUTCOME_{self.mission_outcome}')
+            if ('COMPLETE' in seen or self.mission_outcome == 'COMPLETED') and self.left_arena_t is None:
                 base = 'MISSION_COMPLETED'
             elif 'WAVE' in seen:
                 base = 'REACHED_WAVE_NOT_COMPLETED'

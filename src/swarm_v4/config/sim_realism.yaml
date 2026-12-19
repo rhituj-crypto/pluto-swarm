@@ -1,0 +1,107 @@
+# Real-drone effects for the SIMULATION ONLY (v4_plant_node + v4_rgbd_camera_node, launch arg realism:=true default).
+# Read by swarm_v4/simulation/realism.py. Numbers come from the real-flight log analyses;
+# the log id or source is given next to each. Every section has its own `enabled` switch.
+# Turn everything off with launch arg realism:=false (= the old ideal plant). Added 2026-12-04, tag simreal.
+# 2026-12-05 (tag simperfect, user decision): DEFAULT = near-perfect simulator: downwash + ground effect + real airframe
+# numbers only; every imperfection (lags, backlash, per-drone faults, battery, Wi-Fi, camera, room air) is OFF here.
+# The full realistic set is config/sim_realism_full.yaml (realism_file:=.../sim_realism_full.yaml).
+
+physics:                          # (9) measured airframe + thrust numbers instead of the illustrative defaults
+  enabled: true
+  mass_kg: 0.054                  # weighed (models/pluto_1_2/model.sdf), was 0.050
+  inertia_kg_m2: [6.43e-5, 6.61e-5, 1.2413e-4]   # SDF, was 1.2e-4 / 1.2e-4 / 2.2e-4
+  arm_radius_m: 0.065             # SDF rotor hubs (0.0459, 0.0460) from the COM, was 0.069
+  k_thrust: 1.7e-7
+  thrust_to_weight: 1.48          # real hover ~1650 of a 2000 max at 75 counts per m/s^2 -> 4.7 m/s^2 headroom (was 2.5)
+  motor_time_constant_s: 0.075    # NOT measurable from the 5 Hz flight logs: kept
+  throttle_tau_s: 0.0             # firmware/ESC throttle smoothing, tuned to the real wave size / z lag
+  throttle_backlash_rc: 0         # throttle backlash: real wave only 74-97 % of the reference (controller swing 6-13 counts)
+  vertical_damping_per_s: 0.0     # rotor thrust lapse with climb speed; tuned to the real wave size 74-97 % (theory g/(2 v_induced) ~1.2 gave 40-57 %)
+  attitude_tau_s: 0.0             # slower real angle loop: circle drones 0.11-0.26 s behind on the rotation, xy 4-8 cm (012756)
+  linear_drag_n_per_mps: 0.005    # NOT measurable from the logs: kept
+  # lags / backlash / damping set to 0 here (full-realism values in sim_realism_full.yaml: 0.10 / 8 / 0.4 / 0.12)
+
+ground_effect:                    # (4) extra lift near the floor (the controller removes -30/-15/0 counts at 0.10/0.25/0.40 m)
+  enabled: true
+  gain_at_floor: 0.08             # +8 % thrust at the floor, +4 % at 0.10 m, +1.5 % at 0.25 m, 0.5 % at 0.40 m
+  decay_height_m: 0.15
+
+drones:                           # (8) per-drone differences, in drone order D1.. (hardware.yaml: D1=m2, D2=m1, D3=m3, D4=m4)
+  enabled: false
+  need_tau_s: 1.5                 # time scale of the erratic thrust
+  generic: {line_base: 1660, line_slope: 260, need_base: 1640, need_slope: 260, need_sd_rc: 4}
+  profiles:
+    # line = hardware.yaml hover line; need = fitted steady-hover need (from flight logs); need_sd_rc = erratic part of the needed
+    # throttle sd (normal drones 6-8 counts, D3 16-23); lean / yaw drift / wobble from the 33-log D3 flaw pattern
+    - {name: m2, line_base: 1625, line_slope: 256, need_base: 1617, need_slope: 237, need_sd_rc: 4, wobble_scale: 0.8}
+    - {name: m1, line_base: 1625, line_slope: 250, need_base: 1598, need_slope: 283, need_sd_rc: 4, wobble_scale: 1.0}
+    # m3 as REPAIRED (225003: +15 +- 7 over its line). The broken state (224318: sd 16-23) bobs +-0.3 m and lands
+    # with ALTITUDE_DEFICIT exactly like the real one: set need_sd_rc 16 to reproduce it.
+    - {name: m3, line_base: 1660, line_slope: 360, need_base: 1675, need_slope: 360, need_sd_rc: 7, wobble_scale: 1.35,
+       roll_lean_deg: -1.2, pitch_lean_deg: -1.2, yaw_drift_deg_s: -0.8}
+    - {name: m4, line_base: 1632, line_slope: 220, need_base: 1612, need_slope: 220, need_sd_rc: 5, wobble_scale: 1.2,
+       roll_lean_deg: -0.7, thrust_loss_per_min: 0.10}
+
+battery:                          # (1) pack drain + low-voltage thrust loss
+  enabled: false
+  start_v_per_cell: [4.10, 0.04]  # mean, sd of the resting pack at the start (user charges to >= 4.1 V)
+  fixed_v_per_cell: 4.00          # used for the lines when battery is off
+  drain_v_per_s: 0.0024           # 0.12 V in a 51 s flight (223418), 3.78 -> 3.60 V in 72 s (224622)
+  knee_v: 3.85                    # below: need rises ~170 counts/V faster (m3: 410 vs 240 counts/V)
+  knee_extra_rc_per_v: 170
+  collapse_v: 3.62                # below: pack collapses (224622 fell at ~3.6 V at full throttle)
+  collapse_rc_per_v2: 20000
+  firmware_disarm_v: 3.55         # Pluto firmware disarmed at ~3.58 V reported (224622)
+  reading_sd_v: 0.004
+
+battery_jump:                     # (5) reported voltage jumps up after arming; bridge LineVoltage F1 mirrored
+  enabled: false
+  jump_v: [0.03, 0.13]
+  arrives_after_s: [2.0, 4.0]
+  bridge_liftoff_v_jump: 0.05     # hardware telemetry.liftoff_v_jump_per_cell
+  bridge_post_arm_fast_s: 6.0
+  bridge_post_arm_tau_s: 0.5
+
+turbulence:                       # (2) DOWNWASH: push under another drone + small wake shake near neighbours (no solo shake here;
+                                  # full realism: solo 0.35, wake 0.6)
+  enabled: true
+  solo_tilt_sd_deg: 0.0           # solo hover tilt sd 0.18-0.83 deg (3-drone study 2026-12-01)
+  wake_tilt_deg: 0.25             # extra tilt sd from one neighbour at 0 m (fades with wake_length_m)
+  wake_length_m: 1.1
+  tau_s: 0.04                    # fast shake: same tilt with less velocity jitter (offline calibration)
+  highpass_s: 0.20                # remove the slow part of the shake (it would push the drone sideways)
+  yaw_shake_frac: 0.3             # yaw part of the shake (x the roll/pitch one)
+  alpha_per_tilt_deg: 2.2         # calibration: disturbance per degree of target tilt sd (fitted to flight logs)
+  lateral_tau_s: 1.0
+  lateral_mps2_per_tilt_deg: 0.01
+  vertical_mps2_per_tilt_deg: 0.02
+  downwash_push_mps2: 2.0         # downward push right under another drone 0 m above (fades with height gap / radius)
+  downwash_core_m: 0.08
+  downwash_spread_per_m: 0.25
+
+room_air:                         # (3) slow drift that carries the wakes (issue 8: -y -> +y; +y drone wobbles most)
+  enabled: false
+  velocity_mps: [0.0, 0.15, 0.0]
+  downstream_gain: 0.8            # wake x (1 + 0.8 cos): downstream 1.8x, across 1x, upstream 0.2x (moderate; real +y drone 1.5-2.0 deg)
+
+link:                             # (6) Wi-Fi: one global AP cycle; stalls on most cycles, sometimes a longer shared drop
+  enabled: false
+  cycle_s: 15.358                 # 150 beacon intervals (32 of 34 glitch onsets on it)
+  stall_prob: 0.85                # m4 stalled 52-105 ms in 33 of 37 cycles (ping test)
+  stall_s: [0.05, 0.105]
+  drop_per_cycle: 0.066           # 0.26 drops/min in flight (12-01/02 stats)
+  drop_multi_drone_prob: 0.53     # 53 % hit >= 2 drones at once
+  drop_median_s: 0.25
+  drop_max_s: 0.6                 # real 0.04-1.8 s; > ~0.55 s forces a land (RC_LINK_LOSS_PERSISTS). Raise to 1.8 for the worst case
+  spinup_drop_prob: 0.06          # single drone at motor spin-up (060303 1.3 s, 060015 0.6 s in ~34 runs)
+  spinup_drop_s: [0.2, 0.6]
+
+camera:                           # (7) D455 problems (applied in v4_rgbd_camera_node)
+  enabled: false
+  floor_miss_per_s: 0.05          # resting tag starts failing to decode (~1 in 20 s per drone) ...
+  floor_miss_s: [0.1, 0.35]       # ... for this long: short flickers (>0.39 s = HOLD, >0.75 s = PERCEPTION_LOST land). Real stuck tags
+                                  # last 11-60 s until nudged (done before launch); 001516 lost one at arming. Use [0.8, 2.0] for that
+  spinup_loss_prob: 0.05          # tag lost right after motor spin-up (marker 3, 045520 / 024652: 2 of ~30 runs)
+  spinup_loss_s: [0.2, 0.5]
+  stall_period_s: 0.0             # optional laptop camera stalls: every N s no frames for stall_s (0 = off)
+  stall_s: [0.30, 0.45]

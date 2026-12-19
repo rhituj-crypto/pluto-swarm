@@ -162,6 +162,22 @@ class RigidBodyQuad:
         self._gust = np.zeros(3)
         self._airborne = False
         self.hard_landing = False
+        # realism hooks (simulation/realism.py, tag simreal 2026-12-04). Neutral defaults = the old plant.
+        self.thrust_gain = 1.0          # x actual motor thrust (ground effect, thrust-loss events)
+        self.max_thrust_scale = 1.0     # x motor thrust limit (pack voltage)
+        self.hover_bias_rc = 0.0        # true hover need minus the RC the controller assumes (+ = short of thrust)
+        self.rc_per_mps2_gain = 1.0     # x throttle sensitivity
+        self.angle_bias = np.zeros(2)   # rad: the FC 'level' is tilted (lean)
+        self.yawrate_bias = 0.0         # rad/s heading drift at centred yaw stick
+        self.ext_accel = np.zeros(3)    # world m/s^2 (wake / downwash / gusts)
+        self.ext_ang_acc = np.zeros(3)  # body rad/s^2 (wake shake)
+        self.throttle_tau_s = 0.0       # firmware / ESC throttle lag
+        self.throttle_backlash_rc = 0.0  # firmware / ESC throttle backlash (small changes are partly lost)
+        self.attitude_tau_s = 0.0       # slower real angle loop: roll/pitch set-point lag
+        self._att_f = np.zeros(2)
+        self._thr_b = None
+        self.link_down = []             # [(t0, t1)] extra uplink outages (Wi-Fi stalls / drops)
+        self._thr_f = None
         self.p = np.array(self.p, float).copy()
         for name in ('v', 'angles', 'rates', 'motors'):
             setattr(self, name, np.array(getattr(self, name), float).copy())
@@ -184,7 +200,7 @@ class RigidBodyQuad:
         if L.loss_prob > 0 and self._rng.random() < L.loss_prob:
             self.packets_lost += 1
             return
-        if any(a <= self.t < b for a, b in L.blackout):
+        if any(a <= self.t < b for a, b in L.blackout) or any(a <= self.t < b for a, b in self.link_down):
             self.packets_lost += 1
             return
         delay = max(0.0, L.delay_s + (self._rng.uniform(-L.jitter_s, L.jitter_s) if L.jitter_s > 0 else 0.0))
@@ -228,27 +244,44 @@ class RigidBodyQuad:
             rpr = q.rc_per_rad * mm.rc_per_rad_scale
             desired = np.array(
                 [np.clip((roll_rc - 1500.0) / rpr, -0.35, 0.35), np.clip((pitch_rc - 1500.0) / rpr, -0.35, 0.35)]
-            )
+            ) + self.angle_bias
+            if self.attitude_tau_s > 0:
+                self._att_f += (1 - math.exp(-dt / self.attitude_tau_s)) * (desired - self._att_f)
+                desired = self._att_f.copy()
             err = desired - self.angles[:2]
             inertia = np.array(q.inertia_kg_m2) * mm.inertia_scale
             # Simplified angle-mode PID and rate-loop surrogate in motor torque domain.
             torque_xy = inertia[:2] * (q.attitude_kp_s2 * err - q.attitude_kd_s * self.rates[:2])
-            desired_yawrate = np.clip((yaw_rc - 1500.0) / 100.0, -1.5, 1.5)
+            desired_yawrate = np.clip((yaw_rc - 1500.0) / 100.0, -1.5, 1.5) + self.yawrate_bias
             torque_z = inertia[2] * q.yaw_rate_kp_s * (desired_yawrate - self.rates[2])
-            throttle_accel = (thr_rc - q.assumed_hover_rc - mm.hover_rc_bias) / (q.rc_per_mps2 * mm.rc_per_mps2_scale)
+            if self.throttle_backlash_rc > 0:
+                h = 0.5 * self.throttle_backlash_rc
+                if self._thr_b is None:
+                    self._thr_b = thr_rc
+                elif thr_rc > self._thr_b + h:
+                    self._thr_b = thr_rc - h
+                elif thr_rc < self._thr_b - h:
+                    self._thr_b = thr_rc + h
+                thr_rc = self._thr_b
+            if self.throttle_tau_s > 0:
+                self._thr_f = thr_rc if self._thr_f is None else                     self._thr_f + (1 - math.exp(-dt / self.throttle_tau_s)) * (thr_rc - self._thr_f)
+                thr_rc = self._thr_f
+            throttle_accel = (thr_rc - q.assumed_hover_rc - mm.hover_rc_bias - self.hover_bias_rc) / (
+                q.rc_per_mps2 * mm.rc_per_mps2_scale * self.rc_per_mps2_gain)
             total_force = q.mass_kg * mm.mass_scale * max(0.0, G + throttle_accel)
             mix = np.array([total_force, *torque_xy, torque_z])
             requested = np.linalg.solve(self.mixer, mix)
-            requested = np.clip(requested, 0.0, q.k_thrust * q.max_motor_rad_s**2)
+            requested = np.clip(requested, 0.0, q.k_thrust * q.max_motor_rad_s**2 * self.max_thrust_scale)
             omega_req = np.sqrt(requested / q.k_thrust)
             alpha = 1 - math.exp(-dt / (q.motor_time_constant_s * mm.motor_tau_scale))
             self.motors += alpha * (omega_req - self.motors)
-            force = q.k_thrust * np.asarray(mm.thrust_scale) * self.motors**2
+            force = q.k_thrust * np.asarray(mm.thrust_scale) * self.motors**2 * self.thrust_gain
         loads = self.mixer @ force
         torque = loads[1:]
         J = np.array(q.inertia_kg_m2) * mm.inertia_scale
         self.rates += dt * (
             (torque - np.cross(self.rates, J * self.rates) - q.angular_damping_nm_per_radps * self.rates) / J
+            + (self.ext_ang_acc if self.armed else 0.0)
         )
         # Small-attitude, full Euler kinematic transformation (angles kept < ~20deg).
         phi, theta, _ = self.angles
@@ -268,6 +301,7 @@ class RigidBodyQuad:
             thrust_world / mass
             - np.array([0.0, 0.0, G])
             - (q.linear_drag_n_per_mps * mm.drag_scale / mass) * (self.v - wind)
+            + (self.ext_accel if self.armed else 0.0)
         )
         if self.on_ground and not self.armed:
             acc = np.zeros(3)

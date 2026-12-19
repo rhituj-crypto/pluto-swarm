@@ -46,7 +46,8 @@ def test_world_has_every_drone_the_arena_the_origin_and_the_camera():
     assert root.findtext('./world/gravity').split() == ['0', '0', '0']
     names = visual_names(root)
     for edge in ('south', 'north', 'west', 'east'):
-        assert f'arena_edge_{edge}' in names and f'flight_limit_{edge}' in names
+        # the flight limit is drawn as the geofence outline 'fence_floor_*' since 2026-12-05 (tag scale; was flight_limit_*)
+        assert f'arena_edge_{edge}' in names and f'fence_floor_{edge}' in names
     assert {'axis_x', 'axis_y', 'axis_z', 'camera_body', 'camera_to_origin'} <= names
     camera = next(v for v in root.iter('visual') if v.get('name') == 'camera_body')
     assert [float(x) for x in camera.findtext('pose').split()[:3]] == [0.0, 0.0, 4.2]
@@ -59,7 +60,7 @@ def test_arena_outline_matches_the_planner_arena():
              for v in root.iter('visual') if v.find('pose') is not None}
     assert poses['arena_edge_east'][0] == pytest.approx(cfg.x_max)
     assert poses['arena_edge_south'][1] == pytest.approx(cfg.y_min)
-    assert poses['flight_limit_west'][0] == pytest.approx(cfg.x_min + cfg.boundary_margin)
+    assert poses['fence_floor_west'][0] == pytest.approx(cfg.x_min + cfg.boundary_margin)
 
 
 def rotate(q, v):

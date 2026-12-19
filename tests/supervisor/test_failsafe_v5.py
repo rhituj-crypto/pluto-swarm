@@ -360,6 +360,49 @@ def test_persistent_altitude_deficit_lands_that_drone():
     assert sup.mode['D4'] == 'LAND' and any(f.kind == 'ALTITUDE_DEFICIT' for f in sup.faults)
 
 
+def _deficit_run(secs, d4_est, cmds=None, t0=0.0, sup=None):
+    sup = sup or FaultSupervisor(IDS)
+    refs = {d: np.array(POS[d]) for d in IDS}
+    t = t0
+    for _ in range(int(secs / DT)):
+        t += DT
+        e = nominal_estimates()
+        e['D4'] = d4_est(t)
+        step(sup, t, e, refs=refs, controller_ok=cmds is not None,
+             commands=None if cmds is None else {**{d: np.zeros(3) for d in IDS}, 'D4': np.array(cmds(t), float)})
+    return sup, t
+
+
+def _deficit_fired(sup):
+    return sup.mode['D4'] == 'LAND' or any(f.kind == 'ALTITUDE_DEFICIT' for f in sup.faults)
+
+
+def test_deficit_not_counted_while_climbing_with_thrust_to_spare():
+    """tag altdef (live_20261204_003100): 0.20 m low but climbing at 0.15 m/s with a modest command -> no land."""
+    sup, _ = _deficit_run(3.0, lambda t: est((1.0, 1.0, 0.80), vel=(0, 0, 0.15)), cmds=lambda t: (0, 0, 0.2))
+    assert not _deficit_fired(sup)
+
+
+def test_deficit_counts_at_the_command_cap_or_when_not_rising():
+    sup, _ = _deficit_run(2.0, lambda t: est((1.0, 1.0, 0.80), vel=(0, 0, 0.15)), cmds=lambda t: (0, 0, 0.95))
+    assert _deficit_fired(sup)                                     # climbing, but only at the thrust cap
+    sup, _ = _deficit_run(2.0, lambda t: est((1.0, 1.0, 0.80), vel=(0, 0, -0.02)), cmds=lambda t: (0, 0, 0.3))
+    assert _deficit_fired(sup)                                     # not rising
+
+
+def test_deficit_timer_is_fair_and_cleared_near_the_reference():
+    # 1.0 s low, 1.0 s at 0.10 m low (between clear 0.08 and 0.15: drains at 1x), 1.0 s low -> 1.0 s total < 1.5 s
+    low = lambda t: est((1.0, 1.0, 0.80 if (t % 2.0) < 1.0 else 0.90))
+    sup, _ = _deficit_run(3.0, low, cmds=lambda t: (0, 0, 0.9))
+    assert not _deficit_fired(sup)
+    # old 0.5x drain would have fired: 1.0 -> 0.5 -> 1.5
+    sup = FaultSupervisor(IDS)
+    _deficit_run(1.0, lambda t: est((1.0, 1.0, 0.80)), cmds=lambda t: (0, 0, 0.9), sup=sup)
+    assert sup._deficit_acc['D4'] > 0.9
+    _deficit_run(0.1, lambda t: est((1.0, 1.0, 0.95)), cmds=lambda t: (0, 0, 0.9), t0=1.0, sup=sup)
+    assert sup._deficit_acc['D4'] == 0.0                           # within 0.08 m: cleared
+
+
 def test_battery_voltage_and_link_rtt_monitors():
     sup = FaultSupervisor(IDS)
     dec, t = run(sup, 0.0, 3.0, nominal, battery_v={**{d: 3.8 for d in IDS}, 'D1': 3.2})
@@ -506,7 +549,7 @@ def test_short_rc_blip_is_only_logged():
 
 def _land_with_baro(baro_of_t, seconds):
     """D1 lands; its camera estimate sits on the ground; its own baro follows baro_of_t(t) (true height + offset)."""
-    sup = FaultSupervisor(IDS)
+    sup = FaultSupervisor(IDS, SupervisorConfig(land_style='profile'))   # old profile semantics (tag fwdefault)
     t = 0.0
     for _ in range(int(1.0 / DT)):  # healthy: offset learned at 1.0 m
         t += DT

@@ -3,7 +3,7 @@
 from types import SimpleNamespace as NS
 import math
 import numpy as np
-from swarm_v4.controller.supervisor import FaultSupervisor, SupervisorInput
+from swarm_v4.controller.supervisor import FaultSupervisor, SupervisorConfig, SupervisorInput
 
 IDS = ['D1', 'D2', 'D3', 'D4']
 POS = {'D1': (-1.0, -1.0, 1.0), 'D2': (1.0, -1.0, 1.0), 'D3': (-1.0, 1.0, 1.0), 'D4': (1.0, 1.0, 1.0)}
@@ -67,7 +67,7 @@ def test_long_perception_loss_lands_that_drone_and_never_kills_motors_in_flight(
 
 
 def test_touchdown_disarms_only_the_landed_drone():
-    sup = FaultSupervisor(IDS)
+    sup = FaultSupervisor(IDS, SupervisorConfig(land_style='profile'))      # old profile touchdown rule (tag fwdefault)
     sup.request_land(0.0, {d: est(POS[d]) for d in IDS}, 'test', drones=['D3'])
 
     def mk(t):

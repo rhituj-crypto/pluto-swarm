@@ -83,7 +83,7 @@ ellipsoid, so a drone directly above another is a breach even at 0.4 m.
 | Internal error | any exception inside `update()` | swarm LAND (closed loop where possible); never raises | sim report D (supervisor dies) |
 | Supervisor silent (ROS) | no `/swarm/formation_status` for 0.5 s in flight | controller node sends level + descent RC to every drone (dead-man) | sim report D |
 
-All thresholds live in `SupervisorConfig`; the important ones can be set from `config/drone_params.yaml`, section
+All thresholds live in `SupervisorConfig`; the important ones can be set from `config/mission.yaml`, section
 `failsafe:`.
 
 Which inputs exist where:

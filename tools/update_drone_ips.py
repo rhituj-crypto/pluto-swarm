@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Find each Pluto on the current Wi-Fi by its MAC address and write its new IP into the hardware configs.
+"""Find each Pluto on the current Wi-Fi by its MAC address and write its new IP into hardware.yaml.
 
     ./update_ips.sh            # scan, show what changes, write it (backups *.bak_ips)
     ./update_ips.sh --dry-run  # only show
@@ -18,20 +18,15 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG = os.path.join(HERE, '..', 'src', 'swarm_v4', 'config')
-# MAC -> (config file, drone key in that file)
-DRONES = {
-    '2c:f4:32:11:f7:50': 'D1 (.170, marker 2)',
-    '2c:f4:32:51:af:29': 'D2 (.124/.123, marker 1)',
-    '2c:f4:32:51:af:b7': 'D3 (new drone, marker 3)',
-    '2c:f4:32:51:a9:69': 'D4 (old D1 .181, marker 0)',
+# MAC -> marker id on that drone (its entry in hardware.yaml is found by marker_id)
+MARKER_OF_MAC = {
+    '2c:f4:32:11:f7:50': 2,
+    '2c:f4:32:51:af:29': 1,
+    '2c:f4:32:51:af:b7': 3,
+    '2c:f4:32:51:a9:69': 4,
 }
-TARGETS = {  # file -> {MAC: drone key}
-    'hardware.yaml': {'2c:f4:32:11:f7:50': 'D1', '2c:f4:32:51:af:29': 'D2', '2c:f4:32:51:af:b7': 'D3', '2c:f4:32:51:a9:69': 'D4'},
-    'hardware_d2_alone.yaml': {'2c:f4:32:51:af:29': 'D1'},
-    'hardware_m0_alone.yaml': {'2c:f4:32:51:a9:69': 'D1'},
-    'hardware_d3_alone.yaml': {'2c:f4:32:51:af:b7': 'D1'},
-    'hardware_3drone_m0.yaml': {'2c:f4:32:11:f7:50': 'D1', '2c:f4:32:51:af:29': 'D2', '2c:f4:32:51:a9:69': 'D3'},
-}
+DRONES = {mac: f'marker {m}' for mac, m in MARKER_OF_MAC.items()}
+CONFIG_NAME = 'hardware.yaml'
 
 
 def subnet_hosts():
@@ -65,11 +60,14 @@ def mac_of(ip):
     return m.group(1) if m else None
 
 
-def yaml_ip(path, key):
+def entry_of(path, marker):
+    """(drone key, ip) of the hardware.yaml entry with this marker id; (None, None) when there is none."""
     import yaml
     with open(path) as f:
-        d = (yaml.safe_load(f).get('drones') or {}).get(key) or {}
-    return d.get('ip')
+        for key, d in (yaml.safe_load(f).get('drones') or {}).items():
+            if (d or {}).get('marker_id') == marker:
+                return key, d.get('ip')
+    return None, None
 
 
 def main():
@@ -90,32 +88,27 @@ def main():
     missing = [n for m, n in DRONES.items() if m not in ip_by_mac]
     if missing:
         print('NOT FOUND (switched on? on this Wi-Fi?):', ', '.join(missing))
-    changed = 0
-    for fname, keys in TARGETS.items():
-        path = os.path.join(CFG, fname)
-        text = open(path).read()
-        new = text
-        for mac, key in keys.items():
-            if mac not in ip_by_mac:
-                continue
-            old = yaml_ip(path, key)
-            if old == ip_by_mac[mac]:
-                print(f'  {fname} {key}: {old} (unchanged)')
-                continue
-            if not old or new.count(f'ip: {old}') != 1:
-                print(f'  {fname} {key}: cannot find a unique "ip: {old}" line, edit by hand -> {ip_by_mac[mac]}')
-                continue
-            new = new.replace(f'ip: {old}', f'ip: {ip_by_mac[mac]}')
-            print(f'  {fname} {key}: {old} -> {ip_by_mac[mac]}')
-        if new != text:
-            changed += 1
-            if not a.dry_run:
-                shutil.copy(path, path + '.bak_ips')
-                open(path, 'w').write(new)
-                for mac, key in keys.items():   # verify
-                    if mac in ip_by_mac:
-                        assert yaml_ip(path, key) == ip_by_mac[mac], (fname, key)
-    print(('(dry run: nothing written)' if a.dry_run else 'configs updated') if changed else 'nothing to change')
+    path = os.path.join(CFG, CONFIG_NAME)
+    text = open(path).read()
+    new = text
+    for mac, ip in ip_by_mac.items():
+        key, old = entry_of(path, MARKER_OF_MAC[mac])
+        if key is None:
+            print(f'  {CONFIG_NAME}: no drone with marker {MARKER_OF_MAC[mac]}')
+        elif old == ip:
+            print(f'  {CONFIG_NAME} {key}: {old} (unchanged)')
+        elif not old or text.count(f'ip: {old}') != 1:
+            print(f'  {CONFIG_NAME} {key}: cannot find a unique "ip: {old}" line, edit by hand -> {ip}')
+        else:
+            # placeholder first: two drones may have swapped addresses
+            new = new.replace(f'ip: {old}', f'ip: @{mac}@')
+            print(f'  {CONFIG_NAME} {key}: {old} -> {ip}')
+    for mac, ip in ip_by_mac.items():
+        new = new.replace(f'ip: @{mac}@', f'ip: {ip}')
+    if new != text and not a.dry_run:
+        shutil.copy(path, path + '.bak_ips')
+        open(path, 'w').write(new)
+    print('nothing to change' if new == text else '(dry run: nothing written)' if a.dry_run else 'hardware.yaml updated')
     return 0 if not missing else 1
 
 

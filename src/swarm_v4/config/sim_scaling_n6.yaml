@@ -1,0 +1,11 @@
+# Simulation only, 5-6 drones (2026-12-05, tag scale). The real arena is 3 x 3 m and holds at most 4 drones.
+# Everything not listed here comes from sim_mission.yaml (= mission.yaml + the simulator's tuned gains).
+# Size: the longest formation (a line of 6 at 0.75 m = 3.75 m) + its 0.32 m slot insets fits inside the fence.
+# The simulated camera is raised with the arena (params.sim_camera_height): 3.90 m here, so the whole fence stays
+# in view at the wave top (hover 1.00 + 0.20 m).
+base: sim_mission.yaml
+
+arena: {size_x_m: 4.5, size_y_m: 4.5}        # floor [m]
+geofence: {half_x_m: 2.25, half_y_m: 2.25}     # flight limits +-x, +-y [m]
+formation: {acquisition_speed_mps: 0.30}   # 0.18 in mission.yaml: bigger arena = longer flights to the slots;
+                                            # at 0.18 a 10-drone line planned up to 49 s > the 45 s no-progress guard

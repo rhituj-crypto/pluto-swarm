@@ -3,7 +3,7 @@
   <name>d455f_aruco_tracker</name>
   <version>0.1.0</version>
   <description>Publish RealSense D455f ArUco tracking measurements in ROS 2.</description>
-  <maintainer email="anand@example.com">Anand</maintainer>
+  <maintainer email="swarm@example.invalid">Pluto Swarm Team</maintainer>
   <license>License not specified</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <build_depend>rosidl_default_generators</build_depend>

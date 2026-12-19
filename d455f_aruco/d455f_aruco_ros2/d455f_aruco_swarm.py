@@ -252,7 +252,7 @@ def front_direction(corners, offset_deg):
     return center, (nose/norm if norm > 1e-9 else np.array([0.,-1.]))
 
 
-def draw_front(display, corners, offset_deg, world_marker_rotation=None):
+def draw_front(display, corners, offset_deg, world_marker_rotation=None, frame_yaw_deg=None):
     """Red arrow from the tag to the drone's nose, a red dot on the nose-side edge and the world heading."""
     center, nose = front_direction(corners,offset_deg)
     edge = float(np.linalg.norm(np.roll(np.asarray(corners,dtype=float).reshape(4,2),-1,axis=0)
@@ -266,6 +266,8 @@ def draw_front(display, corners, offset_deg, world_marker_rotation=None):
     if world_marker_rotation is not None:
         x_axis = world_marker_rotation[:,0]
         heading = math.degrees(math.atan2(x_axis[1],x_axis[0]))+90.+offset_deg   # top edge = marker +y
+        if frame_yaw_deg is not None:
+            heading += frame_yaw_deg          # flight-frame heading (tag flightaxes)
         text += f' {((heading+180.)%360.)-180.:+.0f} deg'
     cv2.putText(display,text,tuple(np.rint(tip+nose*8+[-20,4]).astype(int)),0,.45,(0,0,255),1)
 
@@ -620,6 +622,8 @@ def check_marker_depth(raw, depth_data, scale, di, ci, c2d, d2c,
 
 
 def process(args, incoming, outgoing, stop, log, comparison=None, localization=None):
+    flight_frame = FlightFrame(args.flight_frame_config) if getattr(args,'flight_frame_config','') else None   # tag flightaxes (own instance: worker thread)
+    guide = PlacementGuide(args.mission_config, len(args.ids)) if getattr(args,'mission_config','') else None   # tag guide
     front_offsets = {int(mid): float(deg) for mid,deg in getattr(args,'front_offset',None) or ()}
     detector = detector_for(args.dictionary)
     if args.long_range:
@@ -802,13 +806,18 @@ def process(args, incoming, outgoing, stop, log, comparison=None, localization=N
                 cv2.putText(display,f"FLOOR ID {args.reference_id}",tuple(np.rint(ref['corners'][0]).astype(int)),
                             0,.45,(255,200,0),1)
             if display is not None and pose is not None:
-                axis_world = np.array([[0.,0,0],[.25,0,0],[0,.25,0]])
+                flight_axes = flight_frame.axes_in_tracker() if flight_frame is not None else None
+                axis_world = flight_axes if flight_axes is not None else np.array([[0.,0,0],[.25,0,0],[0,.25,0]])
                 axis_camera = axis_world @ pose.rotation.T + pose.translation
                 axis = np.array([rs.rs2_project_point_to_pixel(ci,p.tolist()) for p in axis_camera])
                 o,x,y = np.rint(axis).astype(int)
                 for end,label in [(x,'X'),(y,'Y')]:
                     cv2.arrowedLine(display,tuple(o),tuple(end),(0,255,255),2)
                     cv2.putText(display,label,tuple(end),0,.45,(0,255,255),1)
+                # 2026-12-05 (tag noguide, on request): start spots (LINE / CIRCLE) no longer drawn in the window.
+                # Undo: uncomment the two lines below.
+                # if guide is not None and flight_frame is not None:
+                #     guide.draw(display,pose,ci,flight_frame)        # tag guide: start spots for line / circle
             for mid,size in zip(args.ids,args.marker_sizes):
                 d = found.get(mid)
                 measurement = marker_height = optical = error = delta = None
@@ -947,7 +956,8 @@ def process(args, incoming, outgoing, stop, log, comparison=None, localization=N
                     label = 'CAM ONLY' if position is None and camera_position is not None else state
                     cv2.putText(display,f'{mid} READ | {label}',tuple(corners[0]),0,.45,(255,255,255),1)
                     draw_front(display,d['corners'],front_offsets.get(mid,0.),
-                               observation.world_marker_rotation if observation is not None else None)
+                               observation.world_marker_rotation if observation is not None else None,
+                               flight_frame.yaw_deg() if flight_frame is not None else None)
             elapsed = time.monotonic()-now
             event = dict(timestamp_unix_s=unix,capture_monotonic_s=now,frame=frame,world_valid=pose is not None,
                          frame_id=(f'floor_aruco_{args.reference_id}' if args.calibration_mode == 'marker'
@@ -989,7 +999,172 @@ def process(args, incoming, outgoing, stop, log, comparison=None, localization=N
             outgoing.put(None)
 
 
-def panel(image, event, health, drops, processing_fps):
+# 2026-12-04 (tag uptime, on request): tracker uptime on the console line and the window. It stops publishing to ROS after
+# ~23-30 min, so past UPTIME_WARN_S it says RESTART TRACKER.
+UPTIME_WARN_S = 20 * 60
+
+
+class FlightFrame:
+    """2026-12-04 (tag flightaxes): the FLIGHT system's x/y for the DISPLAY only. hardware.yaml camera.mount_x_m / mount_y_m /
+    mount_yaw_deg is the same transform d455_bridge_node applies to the published (tracker-frame) points, so the yellow axes
+    and the per-drone XYZ in the window match what the drones fly in. Re-read when the file changes (the tape calibration
+    rewrites it a few seconds after the tracker starts). Published data is NOT changed (no double rotation in the bridge)."""
+
+    def __init__(self, path):
+        self.path, self.mtime, self.mount, self.checked = path, None, None, -1e9
+
+    def get(self):
+        now = time.monotonic()
+        if not self.path or now - self.checked < 1.0:
+            return self.mount
+        self.checked = now
+        try:
+            mtime = os.path.getmtime(self.path)
+            if mtime != self.mtime:
+                import yaml
+                cam = (yaml.safe_load(open(self.path)) or {}).get('camera', {}) or {}
+                self.mount = (float(cam.get('mount_x_m', 0.)), float(cam.get('mount_y_m', 0.)),
+                              math.radians(float(cam.get('mount_yaw_deg', 0.))))
+                self.mtime = mtime
+        except Exception:      # file missing / mid-write: keep the last good mount
+            pass
+        return self.mount
+
+    def point(self, p):
+        m = self.get()
+        if m is None or p is None:
+            return None
+        c, s = math.cos(m[2]), math.sin(m[2])
+        return [c*p[0]-s*p[1]+m[0], s*p[0]+c*p[1]+m[1], p[2]]
+
+    def vector(self, v):
+        m = self.get()
+        if m is None or v is None:
+            return None
+        c, s = math.cos(m[2]), math.sin(m[2])
+        return [c*v[0]-s*v[1], s*v[0]+c*v[1], v[2]]
+
+    def yaw_deg(self):
+        """Add to a tracker-frame heading to get the flight-frame heading (deg)."""
+        m = self.get()
+        return None if m is None else math.degrees(m[2])
+
+    def to_tracker(self, p):
+        """Flight-frame point -> tracker floor frame (inverse of point())."""
+        m = self.get()
+        if m is None or p is None:
+            return None
+        c, s = math.cos(m[2]), math.sin(m[2])
+        dx, dy = p[0]-m[0], p[1]-m[1]
+        return [c*dx+s*dy, -s*dx+c*dy, p[2] if len(p) > 2 else 0.]
+
+    def axes_in_tracker(self, length=.25):
+        """Flight origin, flight +X tip, flight +Y tip as tracker-floor points (for drawing)."""
+        m = self.get()
+        if m is None:
+            return None
+        c, s = math.cos(m[2]), math.sin(m[2])
+        r = np.array([[c, -s], [s, c]])
+        o = r.T @ (-np.array(m[:2]))
+        ex, ey = r.T @ np.array([1., 0.]), r.T @ np.array([0., 1.])
+        return np.array([[*o, 0.], [*(o+length*ex), 0.], [*(o+length*ey), 0.]])
+
+
+class PlacementGuide:
+    """2026-12-04 (tag guide, on request): where to place the drones before take-off, drawn on the floor in the window.
+    LINE slots (violet) and CIRCLE slots (blue) come from mission.yaml with the planner's own rules (planner/geometry.py
+    line_slots / circle_slots / min_circle_radius + AUTO_RADIUS_PAD_M; formula copied: the tracker venv cannot import
+    scipy), for len(--ids) drones, in the FLIGHT frame (tape-centre origin) -> FlightFrame.to_tracker -> camera pixels.
+    Re-read when mission.yaml changes (spacing / centre / radius edits move the marks). Display only."""
+
+    LINE_BGR = (255, 0, 255)       # violet / magenta: not used elsewhere in the window
+    CIRCLE_BGR = (255, 0, 0)       # blue
+    AUTO_RADIUS_PAD_M = 0.03       # planner/geometry.py
+
+    def __init__(self, path, n):
+        self.path, self.n, self.mtime, self.checked, self.slots = path, int(n), None, -1e9, None
+
+    @staticmethod
+    def line_slots(center, angle, n, spacing):
+        off = (np.arange(n) - (n - 1) / 2.0) * spacing
+        return np.stack([center[0] + off*np.cos(angle), center[1] + off*np.sin(angle)], axis=-1)
+
+    @staticmethod
+    def circle_slots(center, angle, n, radius):
+        th = angle + 2*np.pi*np.arange(n)/n
+        return np.stack([center[0] + radius*np.cos(th), center[1] + radius*np.sin(th)], axis=-1)
+
+    def get(self):
+        now = time.monotonic()
+        if not self.path or now - self.checked < 1.0:
+            return self.slots
+        self.checked = now
+        try:
+            mtime = os.path.getmtime(self.path)
+            if mtime == self.mtime:
+                return self.slots
+            pkg = os.path.dirname(os.path.dirname(os.path.abspath(self.path)))       # .../src/swarm_v4
+            if pkg not in sys.path:
+                sys.path.insert(0, pkg)
+            from swarm_v4 import params as swarm_params
+            p = swarm_params.load_params(self.path)
+            kw = swarm_params.mission_planner_kwargs(p)
+            spacing = float(kw['nominal_spacing'])
+            ang = math.radians(float(kw.get('line_angle_deg') or 0.0))
+            lc = [float(v) for v in (kw.get('line_center_xy') or (0.0, 0.0))]
+            box = swarm_params.flight_box(p)
+            cc = [float(v) for v in (kw.get('circle_center_xy') or (0.0, 0.0))]
+            n = self.n
+            chord_r = spacing / 2 if n < 2 else spacing / (2*math.sin(math.pi/n))
+            radius = max(chord_r + self.AUTO_RADIUS_PAD_M, float(kw.get('min_circle_radius_m') or 0.0))
+            self.slots = dict(line=self.line_slots(lc, ang, n, spacing), circle=self.circle_slots(cc, 0.0, n, radius),
+                              radius=radius, circle_center=cc, spacing=spacing, line_center=lc, box=box)
+            self.mtime = mtime
+        except Exception:
+            pass
+        return self.slots
+
+    def draw(self, display, pose, intrinsics, flight):
+        g = self.get()
+        if g is None or flight is None or flight.get() is None:
+            return
+
+        def px(xy):
+            t = flight.to_tracker([float(xy[0]), float(xy[1]), 0.])
+            cam = np.asarray(t) @ pose.rotation.T + pose.translation
+            if cam[2] <= 0:
+                return None
+            return tuple(int(round(v)) for v in rs.rs2_project_point_to_pixel(intrinsics, cam.tolist()))
+
+        ring = [px([g['circle_center'][0] + g['radius']*math.cos(a), g['circle_center'][1] + g['radius']*math.sin(a)])
+                for a in np.linspace(0, 2*math.pi, 73)]
+        ring = [q for q in ring if q is not None]
+        if len(ring) > 2:
+            cv2.polylines(display, [np.array(ring, np.int32)], True, self.CIRCLE_BGR, 1, cv2.LINE_AA)
+        line_px = [px(q) for q in g['line']]
+        if all(q is not None for q in line_px) and len(line_px) > 1:
+            cv2.line(display, line_px[0], line_px[-1], self.LINE_BGR, 1, cv2.LINE_AA)
+        for kind, colour, tag in (('circle', self.CIRCLE_BGR, 'C'), ('line', self.LINE_BGR, 'L')):
+            for i, xy in enumerate(g[kind]):
+                q = px(xy)
+                if q is None:
+                    continue
+                cv2.circle(display, q, 4, colour, -1, cv2.LINE_AA)
+                cv2.circle(display, q, 13, colour, 2, cv2.LINE_AA)
+                cv2.putText(display, f'{tag}{i+1} {xy[0]:+.2f},{xy[1]:+.2f}', (q[0]+15, q[1]-6 if kind == 'line' else q[1]+16),
+                            0, .4, colour, 1, cv2.LINE_AA)
+        cv2.putText(display, f"PLACE: LINE (violet) spacing {g['spacing']:.2f} m  |  CIRCLE (blue) r {g['radius']:.2f} m",
+                    (10, display.shape[0]-12), 0, .5, (255, 0, 255), 1, cv2.LINE_AA)
+
+
+def uptime_text(seconds):
+    m, s = divmod(int(max(0.0, seconds)), 60)
+    h, m = divmod(m, 60)
+    up = f'up {h}:{m:02d}:{s:02d}' if h else f'up {m:02d}:{s:02d}'
+    return up + (' RESTART TRACKER' if seconds >= UPTIME_WARN_S else '')
+
+
+def panel(image, event, health, drops, processing_fps, flight=None):
     if image is None:
         image = np.zeros((480,640,3),np.uint8)
     lines = [health, f'Processing {processing_fps:.1f} FPS | Diagnostic drops {drops}']
@@ -1008,6 +1183,8 @@ def panel(image, event, health, drops, processing_fps):
             xyz = r['position_m'] if output_mode or not r.get('verified') else r.get('measured_position_m')
             camera_xyz = r.get('camera_position_m')
             coords = 'XYZ'
+            if flight is not None and xyz is not None and flight.point(xyz) is not None:
+                xyz, coords = flight.point(xyz), 'FLIGHT XYZ'          # tag flightaxes
             if xyz is None and camera_xyz is not None:
                 xyz = camera_xyz
                 coords = 'CAM XYZ'
@@ -1016,6 +1193,8 @@ def panel(image, event, health, drops, processing_fps):
             state = 'CAM ONLY' if coords == 'CAM XYZ' else r['status']
             age_ms = '--' if r['age_s'] is None else str(round(r['age_s']*1000))
             velocity = r['velocity_m_s']
+            if flight is not None and coords == 'FLIGHT XYZ' and velocity is not None:
+                velocity = flight.vector(velocity)          # tag flightaxes
             speed = ' | V ' + ' '.join(f'{v:+.1f}' for v in velocity) if velocity is not None else ''
             lines.append(f"ID {r['id']} {visual} {state} | {coords} {value} | {age_ms}ms{speed}")
             def short(v):
@@ -1055,6 +1234,12 @@ def parse_args(argv, *, output_mode=None, extend_parser=None):
         p.set_defaults(output_mode=output_mode)
     p.add_argument('--ids',nargs=4,type=int,default=[0,1,2,3])
     p.add_argument('--dictionary',default='DICT_4X4_50')
+    p.add_argument('--mission-config',default='',
+                   help='mission.yaml: draw the LINE (violet) and CIRCLE (blue) start spots on the floor (needs '
+                        '--flight-frame-config); re-read when the file changes')
+    p.add_argument('--flight-frame-config',default='',
+                   help='hardware.yaml: show the yellow axes and drone XYZ in the flight frame (camera.mount_x/y/yaw); '
+                        'display only, published data unchanged')
     p.add_argument('--tiny-cells',action='store_true',
                    help='Decode 10-14 px tags better: 8 px per cell, read cell centres (30 %% margins)')
     p.add_argument('--corner-refine',choices=['none','subpix'],default='none',
@@ -1072,6 +1257,9 @@ def parse_args(argv, *, output_mode=None, extend_parser=None):
     p.add_argument('--floor-height-hint',type=float,
                    help='Approximate camera height in metres for identifying a partially visible floor')
     p.add_argument('--reference-size',type=float,default=.30)
+    p.add_argument('--camera-source',default='usb',   # tag netcam: second, separate camera pipeline
+                   help='usb (default: the D455 on this PC) | listen:PORT (d455_stream_server.py --push connects '
+                        'here, e.g. inside Docker) | http://HOST:PORT (pull from d455_stream_server.py)')
     p.add_argument('--fps',type=int,choices=[15,30,60],default=30)
     p.add_argument('--long-range',action='store_true',
                    help='Request 1280x720 at 30 FPS, tune small-marker detection and upscale recovery')
@@ -1111,6 +1299,9 @@ def parse_args(argv, *, output_mode=None, extend_parser=None):
     p.add_argument('--full-every',type=int,default=5)
     p.add_argument('--min-samples',type=int,default=15)
     p.add_argument('--min-floor-points',type=int,default=60)
+    # 2026-12-05 (tag dashboard3_111346): opt-in read-only browser video (preview_stream.py); default off
+    from preview_stream import add_arguments as add_preview_arguments
+    add_preview_arguments(p)
     if extend_parser is not None:
         extend_parser(p)
     a = p.parse_args(argv)
@@ -1141,6 +1332,8 @@ def parse_args(argv, *, output_mode=None, extend_parser=None):
             or a.calibration_seconds<2 or a.floor_motion_deg<=0 or a.floor_motion_m<=0
             or a.sample_history<=a.stable_window or a.stale_seconds<=0 or a.plane_residual<=0):
         p.error('Invalid size, timing, range, or calibration parameters')
+    if not 0 <= a.preview_port <= 65535 or a.preview_fps <= 0 or not 64 <= a.preview_width <= 3840:
+        p.error('--preview-port must be 0..65535 (0 = off), --preview-fps > 0, --preview-width 64..3840')
     return a
 
 
@@ -1178,13 +1371,17 @@ def run(args, on_telemetry=None, *, localization=None):
     comparison = None
     if args.compare_id is not None:
         comparison = localization.make_comparison() if localization is not None else KalmanComparison(args)
-    workers = [Thread(target=capture,args=(args,incoming,status,stop,log)),
+    capture_fn = capture
+    if getattr(args,'camera_source','usb') not in ('','usb'):   # tag netcam: frames from the network
+        from network_source import capture_network as capture_fn
+    workers = [Thread(target=capture_fn,args=(args,incoming,status,stop,log)),
                Thread(target=process,args=(args,incoming,outgoing,stop,log,comparison,localization))]
     window = 'D455f Raw vs Kalman' if comparison is not None else 'D455f RGB and numeric telemetry'
     if localization is not None and comparison is None:
         window = 'D455f ArUco drone localization'
     if output_mode:
         window += f' | {output_mode.upper()}'
+    flight_frame = FlightFrame(args.flight_frame_config) if getattr(args,'flight_frame_config','') else None   # tag flightaxes
     started = time.monotonic()
     latest = 0
     tick = last_print = started
@@ -1195,6 +1392,7 @@ def run(args, on_telemetry=None, *, localization=None):
     last_video_time = None
     headless_trial_started = False
     listener.start()
+    preview = None
     try:
         if not args.headless:
             cv2.namedWindow(window,cv2.WINDOW_AUTOSIZE)
@@ -1202,6 +1400,10 @@ def run(args, on_telemetry=None, *, localization=None):
         print(f'Diagnostics: {output}',file=sys.stderr)
         for worker in workers:
             worker.start()
+        if args.preview_port:
+            # opt-in read-only video: reads the mailboxes above in its own threads; this loop never waits for it
+            from preview_stream import start_from_args
+            preview = start_from_args(args,incoming,outgoing,status,log)
         while not args.seconds or time.monotonic()-started < args.seconds:
             seq, item = outgoing.get()
             _, health = status.get()
@@ -1242,7 +1444,7 @@ def run(args, on_telemetry=None, *, localization=None):
             if now-last_print>=2:
                 state = event['calibration'] if event else 'WORLD INVALID'
                 detail = event.get('calibration_detail','') if event else ''
-                print(f"{health} | {state} | {fps:.1f} processed FPS | {detail}",file=sys.stderr)
+                print(f"{health} | {state} | {fps:.1f} processed FPS | {uptime_text(now-started)} | {detail}",file=sys.stderr)
                 log.info('UI health=%s state=%s processed_fps=%.2f dropped_diagnostics=%d',health,state,fps,diagnostic.dropped)
                 last_print = now
             if comparison is not None:
@@ -1254,11 +1456,13 @@ def run(args, on_telemetry=None, *, localization=None):
                     headless_trial_started = True
             if not args.headless:
                 if comparison is not None:
-                    view = comparison.panel(image,event,health,fps,now)
+                    view = comparison.panel(image,event,f'{health} | {uptime_text(now-started)}',fps,now)
                 elif localization is not None:
-                    view = localization.panel(image,event,health,fps,diagnostic.dropped,now)
+                    view = localization.panel(image,event,f'{health} | {uptime_text(now-started)}',fps,diagnostic.dropped,now,
+                                              flight=flight_frame)
                 else:
-                    view = panel(image,event,health,diagnostic.dropped,fps)
+                    view = panel(image,event,f'{health} | {uptime_text(now-started)}',diagnostic.dropped,fps,
+                                 flight=flight_frame)
                 cv2.imshow(window,view)
                 key = cv2.waitKey(10)&255
                 if key in (27,ord('q')) or cv2.getWindowProperty(window,cv2.WND_PROP_VISIBLE)<1:
@@ -1274,6 +1478,8 @@ def run(args, on_telemetry=None, *, localization=None):
         pass
     finally:
         stop.set()
+        if preview is not None:
+            preview.close()
         for worker in workers:
             if worker.ident is not None:
                 worker.join()

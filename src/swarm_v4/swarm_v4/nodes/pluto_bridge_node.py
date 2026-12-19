@@ -35,7 +35,7 @@ from swarm_v4.hardware.bridge_core import HeadingFusion, LiftoffBoost, LineVolta
 from swarm_v4.hardware.config import HardwareConfigError, load_hardware_config
 from swarm_v4.hardware.link_schedule import SlotClock
 from swarm_v4.hardware.pluto_link import PlutoLink
-from swarm_v4.hardware.rc_map import RcMapError, hover_throttle, map_candidate
+from swarm_v4.hardware.rc_map import RcMapError, hover_throttle, map_candidate, throttle_max
 from .clock_sync_node import PROBE_TOPIC, PROBE_EXPIRY_S, reply_topic
 from .ros_helpers import to_stamp
 from .v4_common import json_msg
@@ -178,7 +178,7 @@ def main(args=None):
                     if self.armed_now.get(d, False):
                         extra += self.low_pack.counts(d)
                     if extra:
-                        throttle = int(min(throttle + extra, float(self.cfg['rc']['throttle']['max'])))
+                        throttle = int(min(throttle + extra, throttle_max(self.cfg['rc'], self.cfg['drones'][d])))
                 if self.dry_run:
                     self.rc_would_send[d] = [roll, pitch, throttle, yaw]
                 elif not self.links[d].set_rc(roll, pitch, throttle, yaw):
@@ -333,7 +333,8 @@ def main(args=None):
                               'rc_age_s': None if s.rc_age_s is None else round(s.rc_age_s, 3),
                               'packets_sent': s.packets_sent, 'replies': s.replies, 'reconnects': s.reconnects,
                               'parse_errors': s.parse_errors, 'rc_rejected': s.rc_rejected,
-                              'slot_late': s.slot_late, 'send_gap_p50_ms': s.send_gap_p50_ms,
+                              'slot_late': s.slot_late, 'backlog_skips': s.backlog_skips,
+                              'send_gap_p50_ms': s.send_gap_p50_ms,
                               'send_gap_max_ms': s.send_gap_max_ms,
                               'last_error': s.last_error, 'events': s.events[-5:]} for d, s in snaps.items()}}))
             mono = time.monotonic()

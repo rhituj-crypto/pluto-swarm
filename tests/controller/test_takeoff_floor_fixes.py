@@ -18,7 +18,7 @@ CFG = os.path.join(HERE, '..', '..', 'src', 'swarm_v4', 'config')
 
 
 def flight_cfg():
-    p = PR.load_params(os.path.join(CFG, 'drone_params_d1_1m.yaml'))
+    p = PR.load_params(os.path.join(CFG, 'mission.yaml'))
     return Config(**PR.controller_overrides(p))
 
 

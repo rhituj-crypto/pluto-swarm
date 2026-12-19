@@ -1,4 +1,4 @@
-"""config/drone_params.yaml + swarm_v4/params.py: the one parameter file for planner, controller and supervisor."""
+"""config/mission.yaml + swarm_v4/params.py: the one parameter file for planner, controller and supervisor."""
 import math
 
 import numpy as np
@@ -13,11 +13,11 @@ from swarm_v4.controller.supervisor import SupervisorConfig
 
 def shipped():
     p = P.load_params()
-    assert p.get('_path', '').endswith('drone_params.yaml')
+    assert p.get('_path', '').endswith('mission.yaml')
     return p
 
 
-# The values the code used before drone_params.yaml existed. The shipped file is meant to be edited, so the mapping is
+# The values the code used before the parameter file existed. The shipped file is meant to be edited, so the mapping is
 # checked against this fixed copy rather than against whatever the file currently says.
 ORIGINAL = """
 flight: {max_speed_mps: 0.55, max_accel_xy_mps2: 0.70, max_accel_z_mps2: 0.55, max_tilt_deg: 12.0, hover_height_m: 0.90}

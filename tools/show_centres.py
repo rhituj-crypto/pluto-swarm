@@ -10,7 +10,7 @@ Marks on the picture:
     GREEN X          point on the floor directly below the camera lens (from the depth floor fit)
     BLUE square      centre of the image (640, 360)
     MAGENTA circle   flight system origin (0, 0) with its +x / +y axes, from mount_x_m / mount_y_m / mount_yaw_deg
---write  measures 40 frames and writes those three values into every hardware*.yaml next to --config (backups
+--write  measures 40 frames and writes those three values into the --config file (backup
          .bak_tapeorigin_HHMMSS) so the flight (0,0) is the tape centre and +x runs along the tape. Stop the tracker
          first, restart it afterwards. The tracker's frame: origin under the lens, x = image right, tilt removed by its
          own floor fit (swarm_world.plane_pose), so these three numbers are all that place it on the tape.
@@ -211,9 +211,8 @@ def tape_in_floor_frame(corners_px, K, up, height):
 
 
 def update_mount(args, corners_px, K, up, height, colour, source):
-    """Write mount_x_m / mount_y_m / mount_yaw_deg (all hardware*.yaml next to --config) so the flight (0,0) is the
+    """Write mount_x_m / mount_y_m / mount_yaw_deg (in the --config file) so the flight (0,0) is the
     tape centre and +x runs along the tape, unless that moves the origin less than --min-change-cm/-deg."""
-    import glob
     tc, rot, side = tape_in_floor_frame(corners_px, K, up, height)
     if np.ptp(side) > 0.10:
         print(f'tape sides {side.round(3)} m differ by > 10 cm: wrong lines? nothing written.')
@@ -221,7 +220,9 @@ def update_mount(args, corners_px, K, up, height, colour, source):
     cam = (yaml.safe_load(open(args.config)) or {}).get('camera', {})
     mx, my = float(cam.get('mount_x_m', 0.0)), float(cam.get('mount_y_m', 0.0))
     yaw = np.radians(float(cam.get('mount_yaw_deg', 0.0)))
-    yaw_new = -rot
+    # 2026-12-04 (tag axisturn): camera.world_axis_turn_deg turns the flight frame by a fixed angle on top of the tape
+    # alignment (the square tape only fixes the axes modulo 90 deg). 90 = world +y along the camera's long image side.
+    yaw_new = -rot + np.radians(float(cam.get('world_axis_turn_deg', 0.0)))
     Rn = np.array([[np.cos(yaw_new), -np.sin(yaw_new)], [np.sin(yaw_new), np.cos(yaw_new)]])
     Ro = np.array([[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]])
     off = -Rn @ tc
@@ -238,9 +239,10 @@ def update_mount(args, corners_px, K, up, height, colour, source):
               f'(limits {args.min_change_cm} cm / {args.min_change_deg} deg); yaml files not changed.')
         return False
     print(f'flight (0,0) moves {moved*100:.1f} cm, yaw {dyaw:.2f} deg -> writing')
+    turn = float(cam.get('world_axis_turn_deg', 0.0))
     note = (f'{time.strftime("%Y-%m-%d %H:%M")} show_centres.py ({source}): flight (0,0) = {colour} tape centre, '
-            f'+x along the tape')
-    write_mount(sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(args.config)), 'hardware*.yaml'))),
+            + (f'+x along the tape turned {turn:+g} deg (world_axis_turn_deg)' if turn else '+x along the tape'))
+    write_mount([os.path.abspath(args.config)],
                 off[0], off[1], np.degrees(yaw_new), note)
     return True
 
@@ -295,8 +297,8 @@ def main():
     ap.add_argument('--once', action='store_true', help='measure, print, save show_centres.png and exit')
     ap.add_argument('--write', action='store_true',
                     help='average 40 frames and write mount_x_m / mount_y_m / mount_yaw_deg so that the flight (0,0) is '
-                         'the tape centre and +x runs along the tape, into hardware*.yaml next to --config '
-                         '(each file backed up as .bak_tapeorigin_HHMMSS)')
+                         'the tape centre and +x runs along the tape, into the --config file '
+                         '(backed up as .bak_tapeorigin_HHMMSS)')
     ap.add_argument('--min-change-cm', type=float, default=0.5,
                     help='--write: leave the yaml files alone if the origin moves less than this (default 0.5 cm)')
     ap.add_argument('--min-change-deg', type=float, default=0.2,
@@ -399,7 +401,7 @@ def main():
                     lines.append(f'TAPE CENTRE in flight frame: x {w_c[0]*100:+5.1f} cm  y {w_c[1]*100:+5.1f} cm  (0 = aligned)')
                     lines.append('tape corners in flight frame: ' + '  '.join(f'({c[0]:+.2f},{c[1]:+.2f})' for c in w_corn))
                     lines.append(f'tape centre vs under-lens: x {tc[0]*100:+5.1f} cm  y {tc[1]*100:+5.1f} cm')
-                    yaw_new = -rot
+                    yaw_new = -rot + np.radians(float(cam.get('world_axis_turn_deg', 0.0)))   # tag axisturn
                     Rn = np.array([[np.cos(yaw_new), -np.sin(yaw_new)], [np.sin(yaw_new), np.cos(yaw_new)]])
                     off = -Rn @ tc
                     lines.append(f'  -> to align: mount_x_m {off[0]:+.3f}  mount_y_m {off[1]:+.3f}  mount_yaw_deg {np.degrees(yaw_new):+.2f}'

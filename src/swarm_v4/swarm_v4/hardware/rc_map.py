@@ -45,6 +45,12 @@ def hover_throttle(drone_cfg: dict, v_per_cell: float | None = None) -> float:
     return float(hover) + _clamp(comp, -lim, lim)
 
 
+def throttle_max(rc_cfg: dict, drone_cfg: dict) -> float:
+    """Upper throttle limit of this drone: its own throttle_max, else rc.throttle.max."""
+    own = drone_cfg.get('throttle_max')
+    return float(rc_cfg['throttle']['max'] if own is None else own)
+
+
 def map_throttle(value: float, rc_cfg: dict, drone_cfg: dict, v_per_cell: float | None = None) -> int:
     t = rc_cfg['throttle']
     deflection = (float(value) - float(t['center_in'])) * float(t['gain'])
@@ -55,7 +61,7 @@ def map_throttle(value: float, rc_cfg: dict, drone_cfg: dict, v_per_cell: float 
             out = float(t['center_out']) + math.copysign(float(t['deadband_comp']) + abs(deflection), deflection)
     else:
         out = hover_throttle(drone_cfg, v_per_cell) + deflection
-    return int(round(_clamp(out, float(t['min']), float(t['max']))))
+    return int(round(_clamp(out, float(t['min']), throttle_max(rc_cfg, drone_cfg))))
 
 
 def map_candidate(candidate, rc_cfg: dict, drone_cfg: dict, v_per_cell: float | None = None) -> tuple[int, int, int, int]:

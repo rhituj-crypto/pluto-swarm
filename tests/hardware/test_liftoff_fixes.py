@@ -54,7 +54,7 @@ def test_small_jump_keeps_the_assumed_jump_during_the_window_then_settles_on_the
 
 
 def test_hardware_configs_get_the_f1_defaults():
-    t = load_hardware_config(os.path.join(CFG, 'hardware_d2_alone.yaml'))['telemetry']
+    t = load_hardware_config(os.path.join(CFG, 'hardware.yaml'))['telemetry']
     assert (t['liftoff_v_jump_per_cell'], t['post_arm_fast_s'], t['post_arm_tau_s']) == (0.05, 6.0, 0.5)
 
 
@@ -73,7 +73,7 @@ def test_simulator_default_has_no_base_offset():
 
 
 def test_flight_config_sets_minus_20():
-    p = PR.load_params(os.path.join(CFG, 'drone_params_d1_1m.yaml'))
+    p = PR.load_params(os.path.join(CFG, 'mission.yaml'))
     assert Config(**PR.controller_overrides(p)).takeoff_base_offset_rc == -20.0
 
 
@@ -125,10 +125,5 @@ def test_boost_only_after_first_flying_command_then_hold_fade_and_reset_on_disar
 
 def test_no_drone_has_a_boost_in_the_configs():
     # 2026-12-01 14h: boost OFF for markers 2 and 0 (its fade caused sinks); lines refit instead
-    import glob
-    for f in glob.glob(os.path.join(CFG, 'hardware*.yaml')):
-        if '.bak' in f:
-            continue
-        for d, e in load_hardware_config(f)['drones'].items():
-            if e.get('ip'):
-                assert e['liftoff_boost_counts'] == 0, (f, d)
+    for d, e in load_hardware_config(os.path.join(CFG, 'hardware.yaml'))['drones'].items():
+        assert e['liftoff_boost_counts'] == 0, d

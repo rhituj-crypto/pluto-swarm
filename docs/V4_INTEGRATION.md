@@ -1,8 +1,7 @@
 # v4 standalone system → ROS 2 integration
 
-Source: `InterIIT_Swarm_Standalone_Python_Corrected_v4 (1).zip` (pure Python, no ROS). Everything in it is now part
+Source: the v4 standalone Python system (pure Python, no ROS). Everything in it is now part
 of this workspace, either as ROS 2 nodes, as libraries used by the nodes, or as reference material.
-A backup of the pre-v4 sources is in `~/ros2_ws/interiit_integrated/backups/pre_v4_*.tar.gz`.
 
 **SIMULATION ONLY.** No hardware bridge. All plant, camera and RC-mapping numbers are the v4 PROVISIONAL values.
 
@@ -97,7 +96,7 @@ See the "Verified" section at the end of this file.
 ## 6. Tests
 
 ```bash
-cd ~/ros2_ws/interiit_integrated/InterIIT_Swarm_ROS2_Integrated/standalone_v4
+cd <workspace>/standalone_v4
 export PYTHONPATH=$PWD/../src/swarm_integration:$PWD/../src/swarm_cascaded_controller
 python3 -m pytest -q -m "not slow"        # 194 fast tests
 python3 -m pytest -q -m slow tests/mission   # 2 full standalone missions (minutes)

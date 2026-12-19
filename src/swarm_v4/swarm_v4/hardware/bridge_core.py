@@ -167,9 +167,10 @@ class LineVoltage:
     post_arm_tau_s. Afterwards: the plain reading with the old ~3 s smoothing (0.017 per tick at 20 Hz).
     Only the hover line uses this; failsafes use the raw reading."""
 
-    SLOW_ALPHA = 0.017
+    SLOW_ALPHA = 0.017   # default of hardware.yaml telemetry.line_v_slow_alpha (tag slowalpha)
 
     def __init__(self, telemetry_cfg: dict, dt: float):
+        self.slow_alpha = float(telemetry_cfg.get('line_v_slow_alpha', self.SLOW_ALPHA))
         self.jump = float(telemetry_cfg.get('liftoff_v_jump_per_cell', 0.0))
         self.fast_s = float(telemetry_cfg.get('post_arm_fast_s', 0.0))
         self.fast_alpha = 1.0 - math.exp(-float(dt) / max(float(telemetry_cfg.get('post_arm_tau_s', 0.5)), 1e-3))
@@ -182,14 +183,14 @@ class LineVoltage:
         if not armed:
             self.arm_t.pop(d, None)
             self.v_arm.pop(d, None)
-            target, alpha = v + self.jump, self.SLOW_ALPHA
+            target, alpha = v + self.jump, self.slow_alpha
         else:
             if d not in self.arm_t:
                 self.arm_t[d], self.v_arm[d] = now, v
             if now - self.arm_t[d] < self.fast_s:
                 target, alpha = max(v, self.v_arm[d] + self.jump), self.fast_alpha
             else:
-                target, alpha = v, self.SLOW_ALPHA
+                target, alpha = v, self.slow_alpha
         new = target if old is None else old + alpha * (target - old)
         self.value[d] = new
         return new

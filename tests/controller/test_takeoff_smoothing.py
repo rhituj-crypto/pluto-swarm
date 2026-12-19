@@ -82,7 +82,7 @@ def test_settle_smoothing_only_in_the_first_seconds():
 
 def test_site_file_turns_it_on_and_params_validate():
     from pathlib import Path
-    cfg = Path(__file__).resolve().parents[2] / 'src' / 'swarm_v4' / 'config' / 'drone_params_d1_1m.yaml'
+    cfg = Path(__file__).resolve().parents[2] / 'src' / 'swarm_v4' / 'config' / 'mission.yaml'
     assert P.controller_overrides(P.load_params(cfg))['takeoff_az_smoothing_s'] == 0.20
     with pytest.raises(ValueError):
         P.validate({'takeoff': {'command_smoothing_s': 0.9}})

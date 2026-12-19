@@ -1,0 +1,14 @@
+# SIMULATION ONLY, physics:=gazebo with 1-4 drones (chosen automatically by v4_mission.launch.py unless params_file:= /
+# SWARM_PARAMS_FILE is given). Everything else comes from sim_mission.yaml (-> mission.yaml).
+# 2026-12-05 (tag simfast): Gazebo mode has rotor drag (horizontal drag ~ speed x rotor speed) that the controller's
+# feed-forward does not know; on the circle the drones trailed ~2 cm behind the rotation (xy RMS 2.8 cm vs 0.5 on our
+# plant). A stronger x/y velocity integrator cancels the slowly turning drag force (tools/sim_tune_bench.py --physics
+# gazebo --task circle, 24-point sweep): xy 2.81 -> 0.64 cm, along-track -1.97 -> -0.14 cm; line 0.33 -> 0.38 cm.
+# On our own plant these gains were slightly worse (no drag to cancel), so they apply to Gazebo mode only.
+base: sim_mission.yaml
+
+pid:                             # gains per axis [x, y, z]
+  pos_kp: [2.5, 2.5, 1.00]       # sim_mission x/y 2.0
+  vel_kp: [1.6, 1.6, 1.6]        # sim_mission x/y 1.25
+  vel_ki: [1.0, 1.0, 0.65]       # sim_mission x/y 0.30: cancels the rotor drag on the moving circle
+  vel_kd: [0.5, 0.5, 0.4]

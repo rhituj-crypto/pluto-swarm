@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>D455 Browser Probe</title>
+<style>
+:root{--bg:#111418;--fg:#dde3ea;--mut:#8c98a6;--ok:#3fb950;--bad:#f85149;--warn:#d29922;--card:#1b2027}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,sans-serif}
+h1{font-size:18px;margin:0 0 4px}p{margin:6px 0;color:var(--mut)}button{font:inherit;padding:8px 14px;border-radius:6px;
+border:1px solid #3a4450;background:#25303b;color:var(--fg);cursor:pointer}pre{background:var(--card);padding:10px;
+border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}
+.v{font-weight:600}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+video,canvas{max-width:100%;background:#000;border-radius:4px;margin:4px 0}
+</style></head><body>
+<h1>D455 browser depth probe</h1>
+<p>Question: can THIS browser read the D455's real 16-bit depth (not just colour)? Nothing is sent anywhere; the
+result only shows on this page. The camera must be free: stop the tracker / start the streamer with
+<code>--probe-only</code>. Chrome or Edge works best. Allow camera access when asked.</p>
+<button id="go">Run the probe</button>
+<p id="verdict" class="v"></p>
+<pre id="out">not run yet</pre>
+<div id="views"></div>
+<script>
+const out = document.getElementById('out'), verdict = document.getElementById('verdict');
+const log = (s) => { out.textContent += '\n' + s; };
+function setVerdict(text, cls) { verdict.textContent = text; verdict.className = 'v ' + cls; }
+
+// Read one video frame as float values in [0,1] at full precision via WebGL2 (a 2D canvas would cut it to 8 bit).
+function readFloat(video) {
+  const w = video.videoWidth, h = video.videoHeight;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const gl = c.getContext('webgl2');
+  if (!gl) return { error: 'no WebGL2' };
+  if (!gl.getExtension('EXT_color_buffer_float')) return { error: 'no EXT_color_buffer_float' };
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  try { gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, w, h, 0, gl.RED, gl.FLOAT, video); }
+  catch (e) { return { error: 'R32F upload refused: ' + e.message }; }
+  const err = gl.getError(); if (err) return { error: 'R32F upload GL error ' + err };
+  const fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  const px = new Float32Array(w * h * 4);
+  gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, px);
+  const red = new Float32Array(w * h); for (let i = 0; i < w * h; i++) red[i] = px[i * 4];
+  return { w, h, red };
+}
+
+function stats(red) {
+  const q = new Set(); let nz = 0; const vals = [];
+  for (let i = 0; i < red.length; i += 7) { const v = Math.round(red[i] * 65535); q.add(v); if (v) { nz++; vals.push(v); } }
+  vals.sort((a, b) => a - b);
+  return { distinct16: q.size, nonzeroFrac: nz / Math.ceil(red.length / 7), median16: vals.length ? vals[vals.length >> 1] : 0,
+           coarse: [...q].every(v => v % 257 === 0) };   // 8-bit data scaled to 16 bit lands on multiples of 257
+}
+
+async function probe() {
+  out.textContent = 'browser: ' + navigator.userAgent;
+  setVerdict('running ...', 'warn');
+  document.getElementById('views').innerHTML = '';
+  if (!navigator.mediaDevices?.getUserMedia) { setVerdict('No camera API here (open via http://127.0.0.1, not a file).', 'bad'); return; }
+  try { (await navigator.mediaDevices.getUserMedia({ video: true })).getTracks().forEach(t => t.stop()); }
+  catch (e) { setVerdict('Camera access refused or busy: ' + e.name + ' (is the tracker/streamer using it?)', 'bad'); return; }
+  const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+  log('cameras: ' + cams.map(c => JSON.stringify(c.label)).join(', '));
+  const rs = cams.filter(c => /realsense|depth|d4\d\d/i.test(c.label));
+  log('RealSense-looking cameras: ' + (rs.length || 0));
+  let best = null;
+  for (const cam of (rs.length ? rs : cams)) {
+    for (const kind of ['depth', null]) {
+      const video = { deviceId: { exact: cam.deviceId } };
+      if (kind) video.videoKind = { exact: kind };          // Chrome's experimental depth-camera constraint
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ video }); }
+      catch (e) { log(`  ${cam.label} [${kind || 'plain'}]: refused (${e.name})`); continue; }
+      const track = stream.getVideoTracks()[0], st = track.getSettings();
+      const v = document.createElement('video'); v.muted = true; v.playsInline = true; v.srcObject = stream;
+      await v.play(); await new Promise(r => setTimeout(r, 600));
+      const r = readFloat(v);
+      let line = `  ${cam.label} [${kind || 'plain'}]: ${v.videoWidth}x${v.videoHeight} @${st.frameRate ?? '?'} ` +
+                 `videoKind=${st.videoKind ?? 'n/a'} depthNear=${st.depthNear ?? 'n/a'} depthFar=${st.depthFar ?? 'n/a'}`;
+      if (r.error) line += ' | float read: ' + r.error;
+      else {
+        const s = stats(r.red);
+        line += ` | distinct 16-bit levels ${s.distinct16}, non-zero ${(s.nonzeroFrac * 100).toFixed(0)} %, ` +
+                `median ${s.median16}${s.coarse ? ' (ALL on 8-bit steps)' : ''}`;
+        const real16 = (st.videoKind === 'depth' || kind === 'depth') && s.distinct16 > 300 && !s.coarse;
+        if (real16 && (!best || s.distinct16 > best.s.distinct16)) best = { cam, s, st };
+      }
+      log(line);
+      v.width = 320; document.getElementById('views').appendChild(v);
+      setTimeout(() => stream.getTracks().forEach(t => t.stop()), 3000);
+    }
+  }
+  if (best) {
+    const mm = best.s.median16;                 // D455 default depth unit = 1 mm per step
+    setVerdict(`YES: 16-bit depth readable from "${best.cam.label}" (${best.s.distinct16} levels; median raw ${mm}` +
+               ` ≈ ${(mm / 1000).toFixed(2)} m if 1 mm units; depthFar ${best.st.depthFar ?? '?'}). A browser depth source is possible.`, 'ok');
+  } else {
+    setVerdict('NO: this browser gives no real 16-bit depth from the D455 (8-bit video or refused). ' +
+               'Use the streamer (tools/d455_stream_server.py) for depth.', 'bad');
+  }
+}
+document.getElementById('go').onclick = () => probe().catch(e => setVerdict('probe error: ' + e, 'bad'));
+</script></body></html>

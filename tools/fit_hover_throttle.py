@@ -14,7 +14,7 @@ How (the same method used by hand on 2026-11-29):
     (the controller's thrust gain).
   * Fit  need = hover_throttle + counts_per_volt x (4.13 - V)  over those seconds (robust: 3-sigma outliers dropped).
     If the flights cover less than 0.15 V the slope is kept from the config and only hover_throttle is fitted.
-  * Written only to drone entries with that marker and an ip in hardware*.yaml in the config folder.
+  * Written only to drone entries with that marker and an ip in hardware.yaml.
 Safety: refuses (unless --force) with fewer than 2 flights / 20 seconds of data, or a change of more than 40 counts.
 """
 import argparse
@@ -50,8 +50,12 @@ SKIP_LOGS = {
 }
 
 
-def flight_windows(path):
-    """{marker: [(volts, hover_need), ...]} from one log (1 s windows)."""
+def flight_windows(path, detail=False):
+    """{marker: [(volts, hover_need), ...]} from one log (1 s windows).
+
+    detail=True (dashboard, 2026-12-05 tag dashboard5): the same windows as dicts with the run id, window start, sent
+    throttle, vertical accel, the bridge's own hover line (telemetry hover_throttle_eff, None in older logs), smoothed
+    voltage and low-pack counts. The selection is identical; only more is returned."""
     t0 = None
     phase = None
     marker_of = {}
@@ -84,7 +88,10 @@ def flight_windows(path):
                 est.setdefault(dr, []).append((x['t'], d['p'][2], d['v'][2]))
             elif d.get('state') == 'FLYING' and d.get('rc_sent') and d.get('battery_v_per_cell'):
                 tilt = max(abs(d.get('roll') or 0.0), abs(d.get('pitch') or 0.0))
-                tel.setdefault(dr, []).append((x['t'], d['rc_sent'][2], d['battery_v_per_cell'], tilt))
+                eff, vs, lp = d.get('hover_throttle_eff'), d.get('battery_v_per_cell_smoothed'), d.get('low_pack_counts')
+                tel.setdefault(dr, []).append((x['t'], d['rc_sent'][2], d['battery_v_per_cell'], tilt,
+                                               np.nan if eff is None else eff, np.nan if vs is None else vs,
+                                               np.nan if lp is None else lp))
     out = {}
     for dr, e in est.items():
         if dr not in tel or dr not in marker_of:
@@ -101,10 +108,52 @@ def flight_windows(path):
             accel = np.polyfit(ee[:, 0] - s, ee[:, 2], 1)[0]
             if abs(accel) > 0.8:
                 continue
-            rows.append((float(tt[:, 2].mean()), float(tt[:, 1].mean() - accel * COUNTS_PER_MPS2)))
+            if not detail:
+                rows.append((float(tt[:, 2].mean()), float(tt[:, 1].mean() - accel * COUNTS_PER_MPS2)))
+                continue
+            nm = lambda col: None if np.isnan(tt[:, col]).all() else float(np.nanmean(tt[:, col]))
+            rows.append({'runId': dr, 't': float(s), 'v': float(tt[:, 2].mean()),
+                         'need': float(tt[:, 1].mean() - accel * COUNTS_PER_MPS2), 'sent': float(tt[:, 1].mean()),
+                         'accel': float(accel), 'eff': nm(4), 'vSmoothed': nm(5), 'lowPack': nm(6)})
         if rows:
             out.setdefault(marker_of[dr], []).extend(rows)
     return out
+
+
+def select_flights(marker, last=10, skip=(), log_dir=None, windows=None):
+    """The flights main() uses for one marker: newest first, at most `last`, not in SKIP_LOGS / skip, not older than the
+    marker's first log in MARKERS, with >= 3 usable seconds. Returns [(log name, rows)], newest first.
+    `windows(path)` defaults to flight_windows (the dashboard passes a cached detail=True reader)."""
+    skip = SKIP_LOGS | {os.path.basename(x.rstrip('/')) for x in skip}
+    windows = windows or flight_windows
+    out = []
+    logs = sorted(p for p in glob.glob(os.path.join(log_dir or LOG_DIR, 'live_*')) if os.path.isdir(p))
+    for p in reversed(logs):                # newest first
+        name = os.path.basename(p)
+        if name in skip or len(out) >= last or name < MARKERS.get(marker, ('', ''))[1]:
+            continue
+        rows = windows(p).get(marker) or []
+        if len(rows) >= 3:
+            out.append((name, rows))
+    return out
+
+
+def fit_marker(v, need, cur_k=None):
+    """main()'s fit: slope kept from the config if the flights span < 0.15 V, slope clipped to 50..400.
+    Returns b, k (rounded counts, at REF_V), sd, keep mask, slope_fixed, warnings."""
+    warnings = []
+    span = float(v.max() - v.min())
+    slope_fixed = span < 0.15
+    b, k, sd, keep = robust_fit(v, need, slope=float(cur_k) if (slope_fixed and cur_k) else None)
+    if slope_fixed and cur_k:
+        warnings.append(f'slope kept from the config: voltage range {span:.2f} V < 0.15 V')
+    elif slope_fixed:
+        warnings.append(f'voltage range {span:.2f} V < 0.15 V and no config slope: slope fitted on weak coverage')
+    if not slope_fixed and not (50 <= k <= 400):
+        warnings.append(f'fitted slope {k:.0f} outside 50..400 counts/V: clipped to {float(np.clip(k, 50, 400)):.0f}')
+        b, k, sd, keep = robust_fit(v, need, slope=float(np.clip(k, 50, 400)))
+        slope_fixed = True
+    return int(round(b)), int(round(k)), sd, keep, slope_fixed, warnings
 
 
 def robust_fit(v, need, slope=None):
@@ -130,7 +179,7 @@ def robust_fit(v, need, slope=None):
 def config_entries(marker):
     """[(file, drone key, entry dict)] for drones with this marker and an ip."""
     out = []
-    for path in sorted(glob.glob(os.path.join(CFG_DIR, 'hardware*.yaml'))):
+    for path in [os.path.join(CFG_DIR, 'hardware.yaml')]:
         try:
             drones = (yaml.safe_load(open(path)) or {}).get('drones') or {}
         except yaml.YAMLError:
@@ -141,23 +190,31 @@ def config_entries(marker):
     return out
 
 
-def write_entry(path, key, b, k, note):
-    s = open(path).read()
+def patch_entry_text(s, key, b, k, note):
+    """hardware.yaml text with drones.<key> hover_throttle / hover_counts_per_volt set and a note line: (new, None) or
+    (None, error). Pure: reads and writes nothing (the dashboard uses it to show a diff for manual review)."""
     m = re.search(rf'^  {key}:.*?(?=^  D\d+:|\n\n)', s, re.S | re.M)
     if not m:
-        return 'entry not found'
+        return None, 'entry not found'
     blk = m.group(0)
     nb, n1 = re.subn(r'hover_throttle: \d+', f'hover_throttle: {b}', blk, count=1)
     nb, n2 = re.subn(r'hover_counts_per_volt: \d+', f'hover_counts_per_volt: {k}', nb, count=1)
     if n1 != 1 or n2 != 1:
-        return 'hover_throttle / hover_counts_per_volt not found in the entry'
+        return None, 'hover_throttle / hover_counts_per_volt not found in the entry'
     first, rest = nb.split('\n', 1) if '\n' in nb else (nb, '')
     indent = '       ' if '{' in first else '    '
     nb = first + f'\n{indent}# {note}\n' + rest
     new = s[:m.start()] + nb + s[m.end():]
     d = (yaml.safe_load(new).get('drones') or {}).get(key) or {}
     if d.get('hover_throttle') != b or d.get('hover_counts_per_volt') != k:
-        return 'verification failed (nothing written)'
+        return None, 'verification failed (nothing written)'
+    return new, None
+
+
+def write_entry(path, key, b, k, note):
+    new, err = patch_entry_text(open(path).read(), key, b, k, note)
+    if err:
+        return err
     shutil.copy(path, path + '.bak_fit_' + datetime.datetime.now().strftime('%Y%m%d_%H%M%S'))
     open(path, 'w').write(new)
     return None
@@ -171,20 +228,10 @@ def main():
     ap.add_argument('--force', action='store_true', help='write even with little data or a change > 40 counts')
     ap.add_argument('--skip', action='append', default=[], help='log folder name (live_...) to leave out (repeatable)')
     a = ap.parse_args()
-    skip = SKIP_LOGS | {os.path.basename(x.rstrip('/')) for x in a.skip}
     markers = a.marker or sorted(MARKERS)
-    logs = sorted(p for p in glob.glob(os.path.join(LOG_DIR, 'live_*')) if os.path.isdir(p))
-    per = {m: [] for m in markers}          # marker -> [(log, rows)]
-    for p in reversed(logs):                # newest first
-        name = os.path.basename(p)
-        if name in skip:
-            continue
-        need = [m for m in markers if len(per[m]) < a.last and name >= MARKERS.get(m, ('', ''))[1]]
-        if not need:
-            continue
-        for m, rows in flight_windows(p).items():
-            if m in need and len(rows) >= 3:
-                per[m].append((name, rows))
+    cache = {}
+    windows = lambda p: cache[p] if p in cache else cache.setdefault(p, flight_windows(p))
+    per = {m: select_flights(m, a.last, a.skip, windows=windows) for m in markers}   # marker -> [(log, rows)]
     stamp = datetime.date.today().isoformat()
     for m in markers:
         label = MARKERS.get(m, (f'marker {m}', ''))[0]
@@ -198,13 +245,7 @@ def main():
         entries = config_entries(m)
         cur = entries[0][2] if entries else {}
         cur_b, cur_k = cur.get('hover_throttle'), cur.get('hover_counts_per_volt')
-        span = float(v.max() - v.min())
-        slope_fixed = span < 0.15
-        b, k, sd, keep = robust_fit(v, need, slope=float(cur_k) if (slope_fixed and cur_k) else None)
-        if not slope_fixed and not (50 <= k <= 400):
-            b, k, sd, keep = robust_fit(v, need, slope=float(np.clip(k, 50, 400)))
-            slope_fixed = True
-        b, k = int(round(b)), int(round(k))
+        b, k, sd, keep, slope_fixed, _w = fit_marker(v, need, cur_k)
         print(f'    {len(flights)} flights ({flights[-1][0][-6:]} .. {flights[0][0][-6:]}), {int(keep.sum())} of {len(v)} '
               f'seconds used, battery {v.min():.2f}-{v.max():.2f} V')
         print(f'    fit: hover = {b} + {k} x (4.13 - V)   residual sd {sd:.0f} counts'

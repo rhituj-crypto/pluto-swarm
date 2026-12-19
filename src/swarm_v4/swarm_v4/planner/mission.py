@@ -819,10 +819,11 @@ class SwarmPlanner:
             else:
                 maxfinish = max(p.finish for p in self.paths.values())
                 if self.motion_tau >= maxfinish:
+                    gate_tol, gate_speed = self.cfg.start_gate(self.task)
                     stable = all(
-                        np.linalg.norm(self.states[d].velocity) < self.cfg.settle_speed_m_s
+                        np.linalg.norm(self.states[d].velocity) < gate_speed
                         and np.linalg.norm(self.states[d].position - self.formation.slots[self.drone_slot[d]])
-                        < self.cfg.settle_tol_m
+                        < gate_tol
                         for d in self.ids
                     )
                     if stable:
